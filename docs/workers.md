@@ -22,10 +22,13 @@ current machine's state. Set `<ID>_BIN` to point at a CLI that is not on PATH.
 - Run: `codex exec --json --skip-git-repo-check --sandbox <mode> -c 'approval_policy="never"' -`,
   task on stdin.
 - Resume: `codex exec resume <thread_id> --json --skip-git-repo-check ... -`.
-  The connector captures `thread_id` from `thread.started`.
+  On resume the connector passes the permission mode as
+  `-c 'sandbox_mode="read-only|workspace-write|danger-full-access"'` (the
+  `--sandbox` flag is not accepted by `exec resume`). Verified live with
+  `read-only`.
 - Login: the bundled CLI uses the ChatGPT app's sign-in; a standalone CLI uses
   `codex login`.
-- Verified live: yes (including resume).
+- Verified live: yes (including resume and resume with `read-only`).
 
 ## codebuddy — WorkBuddy / CodeBuddy
 

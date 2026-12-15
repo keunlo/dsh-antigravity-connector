@@ -12,12 +12,13 @@
 
 import { spawn, spawnSync } from 'node:child_process';
 import { createInterface } from 'node:readline';
-import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { homedir, platform } from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { buildEntry } from './lib/entry.mjs';
+import { TOOLS } from './lib/tool-schemas.mjs';
 import { PARSERS } from './lib/parsers.mjs';
 import {
   agentMeta,
@@ -25,11 +26,12 @@ import {
   externalAdapter,
   listExternalAgents,
   resolveAgentId,
+  routeCandidates,
   resolvePermissionMode,
 } from './lib/agents.mjs';
 
 const SERVER_NAME = 'dsh-connector';
-const SERVER_VERSION = '2.0.0';
+const SERVER_VERSION = '2.1.0';
 const PROTOCOL_VERSION = '2025-06-18';
 const IS_WIN = platform() === 'win32';
 const IS_MAC = platform() === 'darwin';
@@ -38,6 +40,7 @@ const MAX_EVENTS = 2000;
 const MAX_STDERR = 200;
 const MAX_RUNS = 50;
 const DEFAULT_MAX_RUN_SECONDS = 3600;
+const DEFAULT_MAX_CONCURRENT_RUNS = 4;
 
 const INSTRUCTIONS = [
   'This connector routes work to several local coding agents on this machine: DeepSeek Harness, Codex/ChatGPT, WorkBuddy/CodeBuddy, Claude Code, Gemini CLI, Hermes, and Doubao (豆包).',
@@ -49,16 +52,13 @@ const INSTRUCTIONS = [
 
 const runs = new Map();
 const requestRuns = new Map();
+const idempotencyKeys = new Map();
 let dshCache;
 
 // ---------------------------------------------------------------- utilities
 
 function log(...parts) {
   process.stderr.write(`[dsh-connector] ${parts.join(' ')}\n`);
-}
-
-function nowIso() {
-  return new Date().toISOString();
 }
 
 function sleep(ms) {
@@ -293,6 +293,98 @@ function maxRunSeconds() {
   return envInt('DSH_CONNECTOR_MAX_RUN_SECONDS', DEFAULT_MAX_RUN_SECONDS, 60, 86_400);
 }
 
+function maxConcurrentRuns() {
+  return envInt('DSH_CONNECTOR_MAX_CONCURRENT_RUNS', DEFAULT_MAX_CONCURRENT_RUNS, 1, 32);
+}
+
+function assertRunCapacity() {
+  const running = [...runs.values()].filter((run) => run.status === 'running').length;
+  const cap = maxConcurrentRuns();
+  if (running >= cap) {
+    throw new InputError(
+      `Too many running agents (${running}/${cap}). Wait for one to finish, cancel one with agent_cancel, ` +
+        'or raise DSH_CONNECTOR_MAX_CONCURRENT_RUNS.',
+    );
+  }
+}
+
+function assertDangerAllowed(mode) {
+  if (mode === 'danger-full-access' && process.env.DSH_CONNECTOR_ALLOW_DANGER !== '1') {
+    throw new InputError(
+      'danger-full-access is blocked. Set DSH_CONNECTOR_ALLOW_DANGER=1 in the MCP server env to allow unrestricted host access, ' +
+        'or use workspace-write / read-only.',
+    );
+  }
+}
+
+function stateDirectory() {
+  const configured = (process.env.DSH_CONNECTOR_STATE_DIR || '').trim();
+  return configured ? expandHome(configured) : path.join(homedir(), '.dsh-connector');
+}
+
+function redactSecrets(text) {
+  return String(text ?? '')
+    .replace(/\bsk-[A-Za-z0-9_-]{16,}\b/g, 'sk-***REDACTED***')
+    .replace(/\b(ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b/g, '***REDACTED***')
+    .replace(/\bgithub_pat_[A-Za-z0-9_]{20,}\b/g, '***REDACTED***')
+    .replace(/\bAKIA[0-9A-Z]{16}\b/g, '***REDACTED***')
+    .replace(/\bBearer\s+[A-Za-z0-9._~-]{12,}\b/gi, 'Bearer ***REDACTED***');
+}
+
+function persistRun(run) {
+  try {
+    const dir = path.join(stateDirectory(), 'runs');
+    mkdirSync(dir, { recursive: true });
+    const data = {
+      id: run.id,
+      agent: run.agent,
+      agentLabel: run.agentLabel,
+      cwd: run.cwd,
+      sessionId: run.sessionId ?? null,
+      status: run.status,
+      startedAt: run.startedAt,
+      endedAt: run.endedAt ?? null,
+      exitCode: run.exitCode ?? null,
+      reason: run.reason ?? null,
+      errorKind: run.errorKind ?? null,
+      final: run.final ?? null,
+      toolCount: run.toolCount ?? 0,
+      toolCounts: run.toolCounts ?? {},
+      permissionMode: run.permissionMode ?? null,
+      model: run.model ?? null,
+      idempotencyKey: run.idempotencyKey ?? null,
+    };
+    const file = path.join(dir, `${run.id}.json`);
+    const temporary = `${file}.tmp`;
+    writeFileSync(temporary, JSON.stringify(data, null, 2));
+    renameSync(temporary, file);
+  } catch (error) {
+    log('could not persist run:', error.message);
+  }
+}
+
+function loadPersistedRun(runId) {
+  try {
+    const file = path.join(stateDirectory(), 'runs', `${runId}.json`);
+    if (!existsSync(file)) return null;
+    const data = JSON.parse(readFileSync(file, 'utf8'));
+    const lost = data.status === 'running';
+    return {
+      ...data,
+      status: lost ? 'lost' : data.status,
+      errorKind: lost ? 'connector_restart' : data.errorKind,
+      events: [],
+      eventCount: 0,
+      toolCalls: [],
+      stderr: [],
+      stdoutNoise: [],
+      errors: [],
+    };
+  } catch {
+    return null;
+  }
+}
+
 function configuredAllowedRoots() {
   const raw = (process.env.DSH_CONNECTOR_ALLOWED_ROOTS || '').trim();
   if (!raw) return [];
@@ -383,9 +475,9 @@ function handleEvent(run, event) {
       const tool = String(event.tool || 'unknown');
       run.toolCount += 1;
       run.toolCounts[tool] = (run.toolCounts[tool] || 0) + 1;
-      run.toolCalls.push({ tool, input: oneLine(JSON.stringify(event.input ?? {}), 300) });
+      run.toolCalls.push({ tool, input: redactSecrets(oneLine(JSON.stringify(event.input ?? {}), 300)) });
       if (run.toolCalls.length > 200) run.toolCalls.shift();
-      eventSink(run, { type: 'tool_call', tool, input: oneLine(JSON.stringify(event.input ?? {}), 300) });
+      eventSink(run, { type: 'tool_call', tool, input: redactSecrets(oneLine(JSON.stringify(event.input ?? {}), 300)) });
       break;
     }
     case 'tool_result':
@@ -397,8 +489,8 @@ function handleEvent(run, event) {
       });
       break;
     case 'error':
-      run.errors.push(oneLine(event.message, 500));
-      eventSink(run, { type: 'error', message: oneLine(event.message, 500) });
+      run.errors.push(redactSecrets(oneLine(event.message, 500)));
+      eventSink(run, { type: 'error', message: redactSecrets(oneLine(event.message, 500)) });
       break;
     case 'final':
       if (typeof event.text === 'string') run.final = truncate(event.text, MAX_FINAL);
@@ -409,6 +501,53 @@ function handleEvent(run, event) {
     default:
       eventSink(run, { type: String(event.type || 'unknown') });
       break;
+  }
+}
+
+function classifyError(run, code) {
+  if (run.spawnError) return 'spawn';
+  if (run.timedOut) return 'timeout';
+  if (run.cancelled) return 'cancelled';
+  const text = [reasonText(run), run.stderr.slice(-12).join(' '), run.errors.slice(-5).join(' ')]
+    .join(' ')
+    .slice(0, 12_000);
+  if (/authentication required|not logged in|no api key|missing_credential|unauthorized|invalid api key|\b401\b|please use \/login|sign in/i.test(text)) {
+    return 'auth';
+  }
+  if (/rate limit|too many requests|\b429\b|quota|insufficient_quota|额度|余额|exceeded your current quota/i.test(text)) {
+    return 'quota_or_rate_limit';
+  }
+  if (/permission denied|not permitted|approval|eacces|read-only file system|sandbox/i.test(text)) {
+    return 'permission';
+  }
+  if (/context length|maximum context|too many tokens|token limit/i.test(text)) return 'context';
+  if (/timed? out|etimedout|\btimeout\b/i.test(text)) return 'timeout';
+  if (code === null || code === -1 || code === undefined) return 'crash';
+  return 'agent_error';
+}
+
+function failureHint(kind, agent) {
+  switch (kind) {
+    case 'auth':
+      return `${agent} is not signed in (or its API key is missing). Sign in once in a terminal, then retry. See docs/workers.md.`;
+    case 'quota_or_rate_limit':
+      return 'The worker hit a rate limit or quota. Wait and retry later, use another worker, or raise the account quota.';
+    case 'permission':
+      return 'The worker denied an action or needs approval. Raise permission_mode, approve in its UI, or narrow the task.';
+    case 'context':
+      return 'The task/context is too large for this worker. Split the task or point it at files instead of pasting content.';
+    case 'timeout':
+      return 'Use wait_seconds=0 + agent_status for long jobs, or raise DSH_CONNECTOR_MAX_RUN_SECONDS.';
+    case 'spawn':
+      return 'The CLI could not be started. Run agent_doctor and check *_BIN / PATH / app bundle.';
+    case 'cancelled':
+      return 'The run was cancelled.';
+    case 'connector_restart':
+      return 'The MCP server restarted while this run was live; run tracking was lost. Start a new run; the vendor session id may still be resumable.';
+    case 'crash':
+      return 'The CLI exited unexpectedly. Run agent_doctor and inspect its stderr tail.';
+    default:
+      return 'The worker reported an error. Inspect reason/stderr, or retry with a smaller task.';
   }
 }
 
@@ -432,10 +571,13 @@ function finishRun(run, code) {
   } else if (run.cancelled) run.status = 'cancelled';
   else if (code === 0 && reasonKind === 'completed') run.status = 'completed';
   else run.status = 'failed';
+  run.errorKind = run.status === 'completed' ? null : classifyError(run, code);
+  persistRun(run);
   if (typeof run.settle === 'function') run.settle();
 }
 
 function startRun(options) {
+  assertRunCapacity();
   const dsh = resolveDsh();
   const args = [...dsh.baseArgs, '--profile', 'headless', '--json'];
   if (options.sessionId) args.push('--session-id', options.sessionId);
@@ -466,6 +608,7 @@ function startRun(options) {
     permissionMode: options.permissionMode ?? null,
     approvalPolicy: options.approvalPolicy ?? null,
     model: null,
+    idempotencyKey: options.idempotencyKey ?? null,
     startedAt: Date.now(),
     endedAt: null,
     status: 'running',
@@ -480,6 +623,7 @@ function startRun(options) {
     errors: [],
     final: null,
     reason: null,
+    errorKind: null,
     cancelled: false,
     timedOut: false,
     maxRunSeconds: cap,
@@ -500,9 +644,11 @@ function startRun(options) {
     });
   } catch (error) {
     run.status = 'failed';
-    run.spawnError = `${error.message} (code=${error.code || '-'} path=${error.path || '-'} cmd=${built.command} args=${built.args.join(' ')})`;
+    run.spawnError = `${error.message} (code=${error.code || '-'} path=${error.path || '-'} cmd=${dsh.command} args=${args.join(' ')})`;
     run.endedAt = Date.now();
+    run.errorKind = 'spawn';
     registerRun(run);
+    persistRun(run);
     run.settled = Promise.resolve();
     return run;
   }
@@ -511,6 +657,7 @@ function startRun(options) {
     run.settle = resolve;
   });
   registerRun(run);
+  persistRun(run);
 
   const stdout = createInterface({ input: child.stdout });
   stdout.on('line', (line) => {
@@ -533,7 +680,7 @@ function startRun(options) {
   stderr.on('line', (line) => {
     if (!line.trim()) return;
     if (run.stderr.length >= MAX_STDERR) run.stderr.shift();
-    run.stderr.push(oneLine(line, 2000));
+    run.stderr.push(redactSecrets(oneLine(line, 2000)));
   });
 
   child.on('error', (error) => {
@@ -564,6 +711,7 @@ function startRun(options) {
 }
 
 function startAgentRun(adapter, options) {
+  assertRunCapacity();
   const spec = detectAgent(adapter.id);
   if (!spec.available) {
     throw new InputError(`${adapter.label} is not available. ${spec.hint || ''}`);
@@ -597,6 +745,7 @@ function startAgentRun(adapter, options) {
     permissionMode: options.permissionMode ?? null,
     approvalPolicy: options.approvalPolicy ?? null,
     model: options.model ?? null,
+    idempotencyKey: options.idempotencyKey ?? null,
     startedAt: Date.now(),
     endedAt: null,
     status: 'running',
@@ -613,6 +762,7 @@ function startAgentRun(adapter, options) {
     errors: [],
     final: null,
     reason: null,
+    errorKind: null,
     cancelled: false,
     timedOut: false,
     maxRunSeconds: cap,
@@ -635,7 +785,9 @@ function startAgentRun(adapter, options) {
     run.status = 'failed';
     run.spawnError = `${error.message} (code=${error.code || '-'} path=${error.path || '-'} cmd=${built.command} args=${built.args.join(' ')})`;
     run.endedAt = Date.now();
+    run.errorKind = 'spawn';
     registerRun(run);
+    persistRun(run);
     run.settled = Promise.resolve();
     return run;
   }
@@ -669,7 +821,7 @@ function startAgentRun(adapter, options) {
       eventSink(run, { type: 'tool_call', tool, input: '' });
     },
     error: (message) => {
-      const value = oneLine(message, 500);
+      const value = redactSecrets(oneLine(message, 500));
       run.errors.push(value);
       eventSink(run, { type: 'error', message: value });
     },
@@ -699,7 +851,7 @@ function startAgentRun(adapter, options) {
   stderr.on('line', (line) => {
     if (!line.trim()) return;
     if (run.stderr.length >= MAX_STDERR) run.stderr.shift();
-    run.stderr.push(oneLine(line, 2000));
+    run.stderr.push(redactSecrets(oneLine(line, 2000)));
   });
 
   child.on('error', (error) => {
@@ -826,6 +978,10 @@ function formatRun(run, { tail = 8, runningHint = true } = {}) {
   if (run.status !== 'running') lines.push(`exit_code: ${run.exitCode}`);
   lines.push(`tool_calls: ${toolSummary(run)}`);
   if (run.status !== 'running' && run.reason) lines.push(`reason: ${reasonText(run)}`);
+  if (run.status !== 'completed' && run.errorKind) {
+    lines.push(`error_kind: ${run.errorKind}`);
+    lines.push(`hint: ${failureHint(run.errorKind, run.agentLabel || run.agent || 'agent')}`);
+  }
 
   const recentCalls = run.toolCalls.slice(-5).map((call) => `  - ${call.tool}: ${call.input}`);
   if (recentCalls.length > 0) {
@@ -955,240 +1111,17 @@ function waitSeconds(value, fallback) {
 
 // ------------------------------------------------------------------- tools
 
-const TOOLS = [
-  {
-    name: 'dsh_delegate',
-    title: 'Delegate a task to DeepSeek Harness',
-    description:
-      'Hand a complete task to DeepSeek Harness (DSH), a local coding agent, and return its final answer. DSH runs with its own tools (shell, file reads/edits, search, installed skills) inside cwd. ' +
-      'Use this for implementation, refactoring, debugging, repo investigation, or any multi-step work you want DSH to perform instead of doing it yourself. ' +
-      'Write a self-contained brief: goal, constraints, absolute paths, how to verify, and ask DSH to list what it changed. ' +
-      'DSH performs ONE turn per call; pass session_id (and the same cwd) to continue a previous conversation. ' +
-      'For long jobs use wait_seconds=0, then poll dsh_status; otherwise this call blocks up to wait_seconds (default 240).',
-    inputSchema: {
-      type: 'object',
-      additionalProperties: false,
-      properties: {
-        task: {
-          type: 'string',
-          minLength: 1,
-          maxLength: 200000,
-          description: 'Complete task brief for DSH, including goal, constraints, absolute paths, and acceptance checks.',
-        },
-        cwd: {
-          type: 'string',
-          description: 'Absolute working directory for the run (the repository). Defaults to the MCP server working directory.',
-        },
-        session_id: {
-          type: 'string',
-          description: 'DSH session id returned by an earlier dsh_delegate call, to continue that conversation. Must be used with the same cwd.',
-        },
-        permission_mode: {
-          type: 'string',
-          description: 'DSH permission preset for this run (for example read-only, workspace-write, danger-full-access). Omit to use the session/default policy.',
-        },
-        approval_policy: {
-          type: 'string',
-          enum: ['ask', 'never'],
-          description: 'Headless has no approval UI: "never" rejects calls that need human approval; "ask" keeps the default selection.',
-        },
-        add_dirs: {
-          type: 'array',
-          items: { type: 'string' },
-          description: 'Extra absolute directories DSH may write to (repeatable --add-dir), e.g. a shared .git directory.',
-        },
-        wait_seconds: {
-          type: 'integer',
-          minimum: 0,
-          maximum: 1800,
-          description: 'How long this call waits for the run before returning "running" (default 240). Use 0 to start asynchronously.',
-        },
-      },
-      required: ['task'],
-    },
-    annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: true },
-  },
-  {
-    name: 'dsh_status',
-    title: 'Follow a DeepSeek Harness run',
-    description:
-      'Read the state, recent events, tool activity, and final answer of a DSH run started by dsh_delegate. Use after dsh_delegate returns running, or to inspect a long run. ' +
-      'Returns the session_id needed to continue the conversation.',
-    inputSchema: {
-      type: 'object',
-      additionalProperties: false,
-      properties: {
-        run_id: { type: 'string', minLength: 1, description: 'The run_id returned by dsh_delegate.' },
-        tail: {
-          type: 'integer',
-          minimum: 0,
-          maximum: 50,
-          description: 'How many recent events to include (default 8).',
-        },
-      },
-      required: ['run_id'],
-    },
-    annotations: { readOnlyHint: true, openWorldHint: false },
-  },
-  {
-    name: 'dsh_cancel',
-    title: 'Cancel a DeepSeek Harness run',
-    description: 'Stop a running DSH process tree. The session log is kept, but an interrupted run may not be resumable.',
-    inputSchema: {
-      type: 'object',
-      additionalProperties: false,
-      properties: {
-        run_id: { type: 'string', minLength: 1, description: 'The run_id returned by dsh_delegate.' },
-      },
-      required: ['run_id'],
-    },
-    annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: false },
-  },
-  {
-    name: 'dsh_doctor',
-    title: 'Check the DeepSeek Harness connector environment',
-    description:
-      'Diagnose the local DSH setup: which dsh binary is used, its version, headless profile presence, credential visibility, platform, and the MCP server runtime. ' +
-      'Run this when dsh_delegate reports a startup or authentication problem.',
-    inputSchema: { type: 'object', additionalProperties: false, properties: {} },
-    annotations: { readOnlyHint: true, openWorldHint: false },
-  },
-  {
-    name: 'agent_list',
-    title: 'List available worker agents',
-    description:
-      'List every worker agent this connector can reach on this machine (DeepSeek Harness, Codex/ChatGPT, WorkBuddy/CodeBuddy, Claude Code, Gemini CLI, Hermes, Doubao, aliases), with availability, version, and install/auth hints. ' +
-      'Call this first when you need to decide which agent should do the work.',
-    inputSchema: { type: 'object', additionalProperties: false, properties: {} },
-    annotations: { readOnlyHint: true, openWorldHint: false },
-  },
-  {
-    name: 'agent_delegate',
-    title: 'Delegate a task to a worker agent',
-    description:
-      'Hand a complete task to one worker agent and return its final answer. Choose the worker with the agent field: dsh (DeepSeek Harness), codex (OpenAI Codex/ChatGPT), codebuddy (WorkBuddy/CodeBuddy), claude (Claude Code), gemini (Gemini CLI), hermes (Hermes), doubao (豆包). ' +
-      'Each agent keeps its own login, model, tools and sandbox; the connector only routes the task. ' +
-      'Give a self-contained brief: goal, constraints, absolute paths, acceptance checks, and ask for a report of what changed and what was verified. ' +
-      'One turn per call. Pass session_id (and the same cwd) to continue a conversation where the agent supports it. ' +
-      'For long jobs use wait_seconds=0 and poll agent_status.',
-    inputSchema: {
-      type: 'object',
-      additionalProperties: false,
-      properties: {
-        agent: {
-          type: 'string',
-          description:
-            'Worker id. Aliases also work: gpt/chatgpt/openai -> codex, workbuddy/wb -> codebuddy, deepseek -> dsh, claude-code -> claude, google-gemini -> gemini, hermes-agent -> hermes, bytedance/豆包 -> doubao.',
-        },
-        task: {
-          type: 'string',
-          minLength: 1,
-          maxLength: 200000,
-          description: 'Complete task brief for the worker, including goal, constraints, absolute paths, and acceptance checks.',
-        },
-        cwd: {
-          type: 'string',
-          description: 'Absolute working directory (the repository). Defaults to DSH_CONNECTOR_DEFAULT_CWD or the MCP server cwd.',
-        },
-        session_id: {
-          type: 'string',
-          description: 'Session/conversation id returned by an earlier call, to continue that agent conversation. Must be used with the same cwd.',
-        },
-        permission_mode: {
-          type: 'string',
-          enum: ['read-only', 'workspace-write', 'danger-full-access', 'plan', 'default'],
-          description:
-            'Normalized permission level, mapped to each agent’s own flags. workspace-write is the safe default for code edits. Claude/CodeBuddy map to acceptEdits, Codex to --sandbox workspace-write, Gemini to auto_edit.',
-        },
-        approval_policy: {
-          type: 'string',
-          enum: ['ask', 'never'],
-          description: 'Only used by DeepSeek Harness headless. Other agents decide their own approvals.',
-        },
-        add_dirs: {
-          type: 'array',
-          items: { type: 'string' },
-          description: 'Extra absolute directories the worker may use (mapped to --add-dir / --include-directories where supported).',
-        },
-        model: {
-          type: 'string',
-          description: 'Optional model override for agents that accept --model/-m. Omit to use the agent’s configured default.',
-        },
-        wait_seconds: {
-          type: 'integer',
-          minimum: 0,
-          maximum: 3600,
-          description: 'How long this call waits before returning "running" (default 240). Use 0 to start asynchronously.',
-        },
-      },
-      required: ['agent', 'task'],
-    },
-    annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: true },
-  },
-  {
-    name: 'agent_status',
-    title: 'Follow a worker-agent run',
-    description:
-      'Read the state, recent events, tool activity, and final answer of a run started by agent_delegate (or a dsh_* alias). ' +
-      'Also returns the session_id needed to continue the conversation.',
-    inputSchema: {
-      type: 'object',
-      additionalProperties: false,
-      properties: {
-        run_id: { type: 'string', minLength: 1, description: 'The run_id returned by agent_delegate.' },
-        tail: {
-          type: 'integer',
-          minimum: 0,
-          maximum: 50,
-          description: 'How many recent events to include (default 8).',
-        },
-      },
-      required: ['run_id'],
-    },
-    annotations: { readOnlyHint: true, openWorldHint: false },
-  },
-  {
-    name: 'agent_cancel',
-    title: 'Cancel a worker-agent run',
-    description: 'Stop a running worker process tree. The agent session log may remain, but an interrupted run may not be resumable.',
-    inputSchema: {
-      type: 'object',
-      additionalProperties: false,
-      properties: {
-        run_id: { type: 'string', minLength: 1, description: 'The run_id returned by agent_delegate.' },
-      },
-      required: ['run_id'],
-    },
-    annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: false },
-  },
-  {
-    name: 'agent_doctor',
-    title: 'Diagnose worker agents',
-    description:
-      'Diagnose one worker (agent field) or list every worker’s detection, command, version, capabilities, and install/auth hints. ' +
-      'Use when agent_delegate reports that an agent is unavailable or fails to start.',
-    inputSchema: {
-      type: 'object',
-      additionalProperties: false,
-      properties: {
-        agent: {
-          type: 'string',
-          description: 'Optional worker id or alias. Omit to diagnose all workers.',
-        },
-      },
-    },
-    annotations: { readOnlyHint: true, openWorldHint: false },
-  },
-];
+// Tool declarations live in lib/tool-schemas.mjs.
+
 
 function findRun(runId) {
   const run = runs.get(runId);
-  if (!run) {
-    throw new InputError(
-      `Unknown run_id "${runId}". Runs are tracked in memory by this connector process; if Antigravity restarted the MCP server, start a new agent_delegate call.`,
-    );
-  }
-  return run;
+  if (run) return run;
+  const persisted = loadPersistedRun(runId);
+  if (persisted) return persisted;
+  throw new InputError(
+    `Unknown run_id "${runId}". This connector tracks runs in memory and under ${path.join(stateDirectory(), 'runs')}; start a new agent_delegate call.`,
+  );
 }
 
 function envFileHasKey(file) {
@@ -1261,6 +1194,22 @@ function doctorReport() {
   }
   report.headless_profile = existsSync(path.join(home, 'profiles', 'headless'));
   report.headless_patch = fileHas(headlessPatch, '- id:');
+  const patchText = (() => {
+    try {
+      return readFileSync(headlessPatch, 'utf8');
+    } catch {
+      return '';
+    }
+  })();
+  report.headless_provider = patchText.match(/provider:\s*([^\s#]+)/)?.[1] || null;
+  report.headless_model = patchText.match(/\bmodel:\s*([^\s#]+)/)?.[1] || null;
+  const headlessModules = path.join(home, 'profiles', 'headless', 'node_modules');
+  report.headless_node_modules = existsSync(headlessModules);
+  try {
+    report.headless_plugins = readdirSync(headlessModules).filter((name) => !name.startsWith('.')).slice(0, 20);
+  } catch {
+    report.headless_plugins = [];
+  }
   if (!report.dsh.found) {
     report.hints.push('Install the dsh command from the DeepSeek Harness app menu, or set DSH_BIN to its path.');
   }
@@ -1339,6 +1288,55 @@ function hasGeminiApiAuth() {
   return false;
 }
 
+function probeAgentHealth(id, spec) {
+  if (id === 'codex') {
+    const probe = runSync(spec.command, [...spec.baseArgs, 'login', 'status'], {
+      env: { ...process.env, ...spec.env },
+      encoding: 'utf8',
+      timeout: 15_000,
+      windowsHide: true,
+    });
+    return {
+      checked: true,
+      ok: probe.status === 0,
+      output: (probe.stdout || probe.stderr || '').trim().slice(0, 300),
+    };
+  }
+  if (id === 'doubao') {
+    const probe = runSync(spec.command, [...spec.baseArgs, 'status', '--json'], {
+      env: { ...process.env, ...spec.env },
+      encoding: 'utf8',
+      timeout: 20_000,
+      windowsHide: true,
+    });
+    let parsed = null;
+    try {
+      parsed = JSON.parse(probe.stdout || '{}');
+    } catch {
+      parsed = null;
+    }
+    return {
+      checked: true,
+      ok: Boolean(parsed?.installed && parsed?.running),
+      installed: parsed?.installed ?? null,
+      running: parsed?.running ?? null,
+      cdp: parsed?.cdpEndpoint ?? null,
+      profile: parsed?.profile?.name ?? null,
+      output: parsed ? null : (probe.stderr || probe.stdout || '').trim().slice(0, 300),
+    };
+  }
+  if (id === 'gemini') {
+    return { checked: true, ok: hasGeminiApiAuth(), auth: hasGeminiApiAuth() ? 'api_key_or_vertex' : 'none', note: hasGeminiApiAuth() ? null : 'Set GEMINI_API_KEY or Vertex credentials; see docs/stability.md.' };
+  }
+  if (id === 'codebuddy') {
+    return { checked: false, note: 'The bundled CLI has its own login. Run it once and use /login; the connector cannot check that non-interactively.' };
+  }
+  if (id === 'dsh') {
+    return { checked: true, ok: true, note: 'Use dsh_doctor for the full DSH profile/credential report.' };
+  }
+  return { checked: false, note: 'No non-interactive auth probe is available for this worker.' };
+}
+
 function agentDoctor(args) {
   if (args.agent === undefined || args.agent === null || args.agent === '') {
     return JSON.stringify(
@@ -1358,7 +1356,11 @@ function agentDoctor(args) {
   } catch (error) {
     throw new InputError(error.message);
   }
-  if (id === 'dsh') return doctorReport();
+  if (id === 'dsh') {
+    const report = JSON.parse(doctorReport());
+    if (args.probe) report.health = { checked: true, ok: true, note: 'Use dsh_doctor for the full profile/credential report.' };
+    return JSON.stringify(report, null, 2);
+  }
   const spec = detectAgent(id);
   const meta = agentMeta(id);
   return JSON.stringify(
@@ -1374,6 +1376,8 @@ function agentDoctor(args) {
       capabilities: meta.capabilities,
       format: meta.format,
       warning: meta.warning || null,
+      verified: meta.verified || null,
+      health: args.probe ? probeAgentHealth(id, spec) : undefined,
     },
     null,
     2,
@@ -1403,6 +1407,63 @@ function progressHook(context, label) {
   };
 }
 
+const FALLBACK_KINDS = new Set(['spawn', 'auth', 'quota_or_rate_limit']);
+
+function launchForAgent(agentId, p) {
+  if (agentId === 'dsh') {
+    if (p.model) throw new InputError('DeepSeek Harness does not accept a per-run model; configure the headless profile instead.');
+    const mode = permissionMode(p.permissionMode);
+    assertDangerAllowed(mode);
+    return startRun({
+      task: p.task,
+      cwd: p.cwd,
+      sessionId: p.sessionId,
+      permissionMode: mode,
+      approvalPolicy: p.approvalPolicy,
+      addDirs: p.addDirs,
+      onEvent: p.onEvent,
+      idempotencyKey: p.idempotencyKey,
+    });
+  }
+  const adapter = externalAdapter(agentId);
+  if (agentId === 'gemini' && !hasGeminiApiAuth() && process.env.DSH_CONNECTOR_ALLOW_GEMINI_OAUTH !== '1') {
+    throw new InputError(
+      'Gemini CLI is installed, but no API-key/Vertex credentials are visible. Google prohibits third-party tools ' +
+        'piggybacking Gemini CLI OAuth and has suspended accounts for it. Set GEMINI_API_KEY (AI Studio) or Vertex ' +
+        'credentials, or set DSH_CONNECTOR_ALLOW_GEMINI_OAUTH=1 to accept the risk.',
+    );
+  }
+  if (p.sessionId && !adapter.capabilities.resume) {
+    throw new InputError(`${adapter.label} does not support session continuation; omit session_id.`);
+  }
+  const limit = adapter.maxTaskChars || 200_000;
+  if (p.task.length > limit) {
+    throw new InputError(
+      `${adapter.label} takes the task on its command line, so this task is too long (${p.task.length} > ${limit} chars). ` +
+        'Shorten the brief, put details in a file in cwd, or use agent="dsh"/"codex" which read the task from stdin.',
+    );
+  }
+  let mode;
+  try {
+    mode = resolvePermissionMode(p.permissionMode);
+  } catch (error) {
+    throw new InputError(error.message);
+  }
+  assertDangerAllowed(mode);
+  return startAgentRun(adapter, {
+    task: p.task,
+    cwd: p.cwd,
+    sessionId: p.sessionId,
+    permissionMode: mode,
+    approvalPolicy: null,
+    addDirs: p.addDirs,
+    model: p.model,
+    waitSeconds: p.wait,
+    onEvent: p.onEvent,
+    idempotencyKey: p.idempotencyKey,
+  });
+}
+
 async function callTool(name, args, context = {}) {
   switch (name) {
     case 'agent_list':
@@ -1413,7 +1474,8 @@ async function callTool(name, args, context = {}) {
       const run = findRun(requireString(args.run_id, 'run_id', { max: 64 }));
       const tail = args.tail === undefined || args.tail === null ? 8 : Number(args.tail);
       if (!Number.isInteger(tail) || tail < 0 || tail > 50) throw new InputError('tail must be an integer between 0 and 50');
-      return { content: [{ type: 'text', text: formatRun(run, { tail, runningHint: true }) }] };
+      const isError = run.status === 'failed' || run.status === 'cancelled' || run.status === 'lost';
+      return { content: [{ type: 'text', text: formatRun(run, { tail, runningHint: true }) }], isError };
     }
     case 'agent_cancel': {
       const run = findRun(requireString(args.run_id, 'run_id', { max: 64 }));
@@ -1425,70 +1487,99 @@ async function callTool(name, args, context = {}) {
       return { content: [{ type: 'text', text: formatRun(run, { tail: 5, runningHint: false }) }] };
     }
     case 'agent_delegate': {
-      let agentId;
-      try {
-        agentId = resolveAgentId(args.agent);
-      } catch (error) {
-        throw new InputError(error.message);
-      }
+      const requested = requireString(args.agent, 'agent', { max: 64 });
       const task = requireString(args.task, 'task');
       const cwd = args.cwd === undefined || args.cwd === null ? defaultCwd() : absoluteDir(args.cwd, 'cwd');
       const sid = sessionId(args.session_id);
       const extraDirs = addDirs(args.add_dirs);
       const wait = waitSeconds(args.wait_seconds, 240);
+      const approval = approvalPolicy(args.approval_policy);
       let model = null;
       if (args.model !== undefined && args.model !== null) {
         model = requireString(args.model, 'model', { max: 200 });
         if (model.startsWith('-')) throw new InputError('model must not start with "-"');
       }
-      const onEvent = progressHook(context, agentId);
+      let idempotencyKey = null;
+      if (args.idempotency_key !== undefined && args.idempotency_key !== null) {
+        idempotencyKey = requireString(args.idempotency_key, 'idempotency_key', { max: 128 });
+        const previousId = idempotencyKeys.get(idempotencyKey);
+        if (previousId) {
+          const previous = runs.get(previousId) || loadPersistedRun(previousId);
+          if (previous) {
+            await waitRun(previous, wait);
+            const isError = previous.status === 'failed' || previous.status === 'cancelled' || previous.status === 'lost';
+            return { content: [{ type: 'text', text: formatRun(previous) }], isError };
+          }
+        }
+      }
 
-      let run;
-      if (agentId === 'dsh') {
-        if (model) throw new InputError('DeepSeek Harness does not accept a per-run model; configure the headless profile instead.');
-        const mode = permissionMode(args.permission_mode);
-        const approval = approvalPolicy(args.approval_policy);
-        try {
-          run = startRun({ task, cwd, sessionId: sid, permissionMode: mode, approvalPolicy: approval, addDirs: extraDirs, onEvent });
-        } catch (error) {
-          throw new InputError(error.message);
+      const params = {
+        task,
+        cwd,
+        sessionId: sid,
+        permissionMode: args.permission_mode,
+        approvalPolicy: approval,
+        addDirs: extraDirs,
+        model,
+        wait,
+        onEvent: undefined,
+        idempotencyKey,
+      };
+
+      if (requested.toLowerCase() === 'auto') {
+        const available = routeCandidates(task).filter((id) => id === 'dsh' || detectAgent(id).available);
+        if (available.length === 0) {
+          throw new InputError('auto routing found no available worker. Run agent_list / agent_doctor to install or sign in one.');
         }
-      } else {
-        const adapter = externalAdapter(agentId);
-        if (agentId === 'gemini' && !hasGeminiApiAuth() && process.env.DSH_CONNECTOR_ALLOW_GEMINI_OAUTH !== '1') {
-          throw new InputError(
-            'Gemini CLI is installed, but no API-key/Vertex credentials are visible. Google prohibits third-party tools ' +
-              'piggybacking Gemini CLI OAuth and has suspended accounts for it. Set GEMINI_API_KEY (AI Studio) or Vertex ' +
-              'credentials, or set DSH_CONNECTOR_ALLOW_GEMINI_OAUTH=1 to accept the risk.',
-          );
+        const attempts = [];
+        let chosen = null;
+        for (const id of available.slice(0, 4)) {
+          params.onEvent = progressHook(context, id);
+          let run;
+          try {
+            run = launchForAgent(id, params);
+          } catch (error) {
+            attempts.push(`${id}: not started (${oneLine(error.message, 200)})`);
+            continue;
+          }
+          await waitRun(run, wait);
+          attempts.push(`${id}: ${run.status}${run.errorKind ? ` (${run.errorKind})` : ''}`);
+          if (run.status === 'running' || run.status === 'completed') {
+            chosen = run;
+            break;
+          }
+          if (!FALLBACK_KINDS.has(run.errorKind) || run.toolCount > 0) {
+            chosen = run;
+            break;
+          }
         }
-        if (sid && !adapter.capabilities.resume) {
-          throw new InputError(`${adapter.label} does not support session continuation; omit session_id.`);
+        if (!chosen) throw new InputError(`auto routing failed for all candidates: ${attempts.join('; ')}`);
+        if (idempotencyKey) {
+          idempotencyKeys.set(idempotencyKey, chosen.id);
+          chosen.idempotencyKey = idempotencyKey;
+          persistRun(chosen);
         }
-        const limit = adapter.maxTaskChars || 200_000;
-        if (task.length > limit) {
-          throw new InputError(
-            `${adapter.label} takes the task on its command line, so this task is too long (${task.length} > ${limit} chars). ` +
-              'Shorten the brief, put details in a file in cwd, or use agent="dsh"/"codex" which read the task from stdin.',
-          );
-        }
-        let mode;
-        try {
-          mode = resolvePermissionMode(args.permission_mode);
-        } catch (error) {
-          throw new InputError(error.message);
-        }
-        run = startAgentRun(adapter, {
-          task,
-          cwd,
-          sessionId: sid,
-          permissionMode: mode,
-          approvalPolicy: null,
-          addDirs: extraDirs,
-          model,
-          waitSeconds: wait,
-          onEvent,
-        });
+        if (context.requestId !== undefined) requestRuns.set(String(context.requestId), chosen.id);
+        if (chosen.status !== 'running' && context.requestId !== undefined) requestRuns.delete(String(context.requestId));
+        const router = `\n\n=== ROUTER ===\nauto: ${attempts.join(' -> ')}\nchosen: ${chosen.agent}`;
+        return {
+          content: [{ type: 'text', text: formatRun(chosen) + router }],
+          isError: chosen.status === 'failed' || chosen.status === 'cancelled',
+        };
+      }
+
+      let agentId;
+      try {
+        agentId = resolveAgentId(requested);
+      } catch (error) {
+        throw new InputError(error.message);
+      }
+      params.onEvent = progressHook(context, agentId);
+      const run = launchForAgent(agentId, params);
+      if (idempotencyKey) {
+        idempotencyKeys.set(idempotencyKey, run.id);
+        run.idempotencyKey = idempotencyKey;
+        persistRun(run);
       }
       if (context.requestId !== undefined) requestRuns.set(String(context.requestId), run.id);
       await waitRun(run, wait);
@@ -1506,6 +1597,20 @@ async function callTool(name, args, context = {}) {
       const approval = approvalPolicy(args.approval_policy);
       const extraDirs = addDirs(args.add_dirs);
       const wait = waitSeconds(args.wait_seconds, 240);
+      let idempotencyKey = null;
+      if (args.idempotency_key !== undefined && args.idempotency_key !== null) {
+        idempotencyKey = requireString(args.idempotency_key, 'idempotency_key', { max: 128 });
+        const previousId = idempotencyKeys.get(idempotencyKey);
+        if (previousId) {
+          const previous = runs.get(previousId) || loadPersistedRun(previousId);
+          if (previous) {
+            await waitRun(previous, wait);
+            const isError = previous.status === 'failed' || previous.status === 'cancelled' || previous.status === 'lost';
+            return { content: [{ type: 'text', text: formatRun(previous) }], isError };
+          }
+        }
+      }
+      assertDangerAllowed(mode);
 
       let progressCount = 0;
       const onEvent = context.progressToken === undefined
@@ -1526,9 +1631,14 @@ async function callTool(name, args, context = {}) {
 
       let run;
       try {
-        run = startRun({ task, cwd, sessionId: sid, permissionMode: mode, approvalPolicy: approval, addDirs: extraDirs, onEvent });
+        run = startRun({ task, cwd, sessionId: sid, permissionMode: mode, approvalPolicy: approval, addDirs: extraDirs, onEvent, idempotencyKey });
       } catch (error) {
         throw new InputError(error.message);
+      }
+      if (idempotencyKey) {
+        run.idempotencyKey = idempotencyKey;
+        idempotencyKeys.set(idempotencyKey, run.id);
+        persistRun(run);
       }
       if (context.requestId !== undefined) requestRuns.set(String(context.requestId), run.id);
       await waitRun(run, wait);
@@ -1542,7 +1652,8 @@ async function callTool(name, args, context = {}) {
       const run = findRun(requireString(args.run_id, 'run_id', { max: 64 }));
       const tail = args.tail === undefined || args.tail === null ? 8 : Number(args.tail);
       if (!Number.isInteger(tail) || tail < 0 || tail > 50) throw new InputError('tail must be an integer between 0 and 50');
-      return { content: [{ type: 'text', text: formatRun(run, { tail, runningHint: true }) }] };
+      const isError = run.status === 'failed' || run.status === 'cancelled' || run.status === 'lost';
+      return { content: [{ type: 'text', text: formatRun(run, { tail, runningHint: true }) }], isError };
     }
     case 'dsh_cancel': {
       const run = findRun(requireString(args.run_id, 'run_id', { max: 64 }));

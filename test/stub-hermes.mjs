@@ -6,5 +6,9 @@ if (args.includes('--version')) {
 }
 const index = args.indexOf('-z');
 const task = index >= 0 ? args[index + 1] : '';
-console.log(`HERMES-STUB: ${task}`);
-if (/FAIL/i.test(task)) process.exitCode = 1;
+const emit = () => {
+  console.log(`HERMES-STUB: ${task}`);
+  if (/FAIL/i.test(task)) process.exitCode = 1;
+};
+if (/SLOW/i.test(task)) setTimeout(emit, 15_000);
+else emit();

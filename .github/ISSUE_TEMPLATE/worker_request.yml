@@ -1,0 +1,28 @@
+name: Worker request
+description: Suggest a CLI/agent to add
+labels: [enhancement, worker]
+body:
+  - type: input
+    id: name
+    attributes:
+      label: Agent / CLI
+    validations:
+      required: true
+  - type: input
+    id: install
+    attributes:
+      label: Install / detection command
+    validations:
+      required: true
+  - type: textarea
+    id: headless
+    attributes:
+      label: Non-interactive mode and JSON/stream output
+      description: The command, flags, and an example of its output.
+    validations:
+      required: true
+  - type: textarea
+    id: auth
+    attributes:
+      label: Auth and terms
+      description: How it logs in, and whether third-party orchestration is allowed.

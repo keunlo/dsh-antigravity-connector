@@ -94,6 +94,14 @@ try {
     workspaceInstall.status === 0 && existsSync(path.join(ws, '.agents', 'mcp_config.json')),
   );
 
+  const vscode = run(['--client', 'vscode', '--workspace', ws, '--name', 'dsh-vscode']);
+  const vscodeConfig = read(path.join(ws, '.vscode', 'mcp.json'));
+  check(
+    'VS Code install uses the "servers" key',
+    vscode.status === 0 && Boolean(vscodeConfig.servers?.['dsh-vscode']?.command),
+    vscode.stderr,
+  );
+
   const broken = path.join(work, 'broken.json');
   writeFileSync(broken, '{ not json', 'utf8');
   const invalid = run(['--config', broken, '--name', 'dsh']);

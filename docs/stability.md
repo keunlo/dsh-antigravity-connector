@@ -13,7 +13,7 @@ Two different things are being tested:
 | Worker | Transport | Evidence |
 |---|---|---|
 | `dsh` | native NDJSON | live-tested (macOS), plus CI stubs |
-| `codex` | official Codex CLI JSONL | live-tested (macOS), including `exec resume` |
+| `codex` | official Codex CLI JSONL | live-tested (macOS), including `exec resume` and resume with `sandbox_mode=read-only` |
 | `hermes` | official Hermes CLI text | live-tested (macOS) |
 | `doubao` | community `doubao-cli` + CDP | live-tested (macOS) after `doubao cdp launch` |
 | `codebuddy` | WorkBuddy's bundled CLI | detection + auth-failure path live; **a successful run needs your own CLI login** |
@@ -22,6 +22,12 @@ Two different things are being tested:
 
 There has been no multi-hour soak test and no real-CLI test on Windows/Linux.
 Treat the first real run of any new worker as a smoke test.
+
+Version 2.1 also adds: structured `error_kind` + hints, health probes
+(`agent_doctor(probe=true)`), auto routing with auth/quota/ spawn fallback,
+run persistence under `~/.dsh-connector`, a concurrency cap, idempotency keys,
+a `danger-full-access` opt-in, secret redaction in stderr/tool previews, parser
+fixtures, multi-client installation, and an extracted tool-schema module.
 
 ## Stability tiers
 
@@ -41,8 +47,9 @@ Treat the first real run of any new worker as a smoke test.
   small live task after an update.
 - Sessions are tied to the CLI that created them. Resuming across a different
   `cwd` (or after a vendor-side logout) fails.
-- Run state is in memory. Restarting Antigravity loses `run_id` tracking, though
-  the vendor session id remains usable.
+- Run state is persisted as metadata only; events and tool traces are in memory.
+  Restarting the MCP server marks live runs as `lost`, but completed runs stay
+  queryable.
 - GUI bridges (Doubao CDP, WorkBuddy app bundle) depend on the desktop app
   staying open and signed in. Doubao's CDP port is only active after
   `doubao cdp launch`.

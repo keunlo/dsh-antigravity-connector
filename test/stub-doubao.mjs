@@ -5,6 +5,10 @@ if (args.includes('--version')) {
   process.exit(0);
 }
 const command = args[0];
+if (command === 'status') {
+  console.log(JSON.stringify({ installed: true, running: true, cdpEndpoint: 'http://127.0.0.1:9225', profile: { name: 'stub' } }));
+  process.exit(0);
+}
 const task = command === 'sessions' && args[1] === 'send' ? args[3] : args[2];
 console.log(
   JSON.stringify({

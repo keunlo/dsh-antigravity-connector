@@ -1,0 +1,47 @@
+name: Bug report
+description: Something failed in the connector or a worker
+labels: [bug]
+body:
+  - type: input
+    id: connector
+    attributes:
+      label: Connector version
+      description: Output of `node server.mjs --version`
+    validations:
+      required: true
+  - type: dropdown
+    id: worker
+    attributes:
+      label: Worker
+      options: [dsh, codex, codebuddy, claude, gemini, hermes, doubao, installer, other]
+    validations:
+      required: true
+  - type: input
+    id: worker_version
+    attributes:
+      label: Worker CLI version
+      description: `agent_doctor` or `<cli> --version`
+  - type: dropdown
+    id: os
+    attributes:
+      label: OS
+      options: [macOS, Windows, Linux]
+  - type: textarea
+    id: repro
+    attributes:
+      label: Reproduction
+      description: Task, agent_delegate arguments, and the returned status/error_kind.
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant output
+      description: Redact credentials and private paths.
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Checks
+      options:
+        - label: I ran `agent_list` and `agent_doctor`.
+        - label: I removed secrets from the output.

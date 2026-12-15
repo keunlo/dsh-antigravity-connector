@@ -1,5 +1,21 @@
 # Changelog
 
+## 2.1.0 — 2026-12-15
+
+Hardening and routing release.
+
+- **Codex resume permissions:** resume now passes `sandbox_mode` via `-c`; live-verified with `read-only`.
+- **Structured failures:** `error_kind` (auth, quota/rate limit, permission, context, timeout, spawn, crash, agent_error, connector_restart) plus actionable hints; `agent_status` returns `isError` for failed/cancelled/lost runs.
+- **Health probes:** `agent_doctor(probe=true)` checks Codex login, Doubao CDP/status, Gemini credentials; `agent_doctor` also reports static DSH headless provider/model/plugins.
+- **Auto routing + fallback:** `agent: "auto"` routes by task type and falls back only on spawn/auth/quota failures with no tool activity; reports the router trace.
+- **Concurrency + persistence:** `DSH_CONNECTOR_MAX_CONCURRENT_RUNS`, run metadata under `DSH_CONNECTOR_STATE_DIR`, `agent_status` after restart, `lost` runs.
+- **Retry safety:** `idempotency_key` returns the earlier run.
+- **Safety:** `danger-full-access` requires `DSH_CONNECTOR_ALLOW_DANGER=1`; stderr/tool previews redacted for common secrets.
+- **Parsers:** fixture tests for Codex/Claude/Gemini/Doubao/text; retry-safe stubs.
+- **Installer:** `--client antigravity|claude-desktop|cursor|vscode|generic`, VS Code `servers` key.
+- **Architecture:** tool schemas moved to `lib/tool-schemas.mjs`; dead exports removed.
+- **Docs:** `docs/verification.md`, stability/safety updates, CI adds Node 26.
+
 ## 2.0.0 — 2026-12-15
 
 Multi-agent bridge: one MCP endpoint, many workers.

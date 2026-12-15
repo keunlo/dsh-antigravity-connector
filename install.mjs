@@ -1,30 +1,33 @@
 #!/usr/bin/env node
 /**
- * Register dsh-connector with Google Antigravity on macOS, Windows, or Linux.
+ * Register the connector with an MCP client on macOS, Windows, or Linux.
  *
- * Merges one entry into Antigravity's mcp_config.json, keeps a timestamped
- * backup, and never rewrites other servers.
+ * Merges one entry into the client's config, keeps a timestamped backup, and
+ * never rewrites other servers or unrelated settings.
  */
 import { copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
-import { homedir } from 'node:os';
+import { homedir, platform } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { buildEntry } from './lib/entry.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const SERVER_PATH = path.join(HERE, 'server.mjs');
+const IS_WIN = platform() === 'win32';
 
 const HELP = `dsh-connector-install
 
-Register this connector with Google Antigravity.
+Register this connector with an MCP client.
 
 Usage:
   dsh-connector-install [options]
   node install.mjs [options]
 
 Options:
-  --config <path>     Write to this mcp_config.json instead of the global one.
-  --workspace <dir>   Write to <dir>/.agents/mcp_config.json (workspace-scoped).
+  --client <name>     antigravity (default), claude-desktop, cursor, vscode, generic.
+  --config <path>     Write to this file instead of the client's default location.
+  --workspace <dir>   Antigravity: <dir>/.agents/mcp_config.json
+                      VS Code:    <dir>/.vscode/mcp.json
   --name <id>         MCP server id (default: dsh).
   --timeout <sec>     Per-tool timeout in seconds (default: 900).
   --node <path>       Node executable recorded in the entry (default: this Node).
@@ -33,9 +36,16 @@ Options:
   --dry-run           Print the resulting JSON without touching files.
   --help              Print this help.
 
-Global config (all platforms): ~/.gemini/config/mcp_config.json
-After writing, restart the server in Antigravity:
-  Customizations -> Installed -> MCP Servers -> <name> -> Restart`;
+Default config paths:
+  antigravity      ~/.gemini/config/mcp_config.json
+  claude-desktop   macOS: ~/Library/Application Support/Claude/claude_desktop_config.json
+                   Windows: %APPDATA%\\Claude\\claude_desktop_config.json
+                   Linux: ~/.config/Claude/claude_desktop_config.json
+  cursor           ~/.cursor/mcp.json
+  vscode           <workspace>/.vscode/mcp.json  (the "servers" key)
+  generic          requires --config
+
+After writing, restart the client's MCP server.`;
 
 function fail(message) {
   console.error(`dsh-connector-install: ${message}`);
@@ -57,6 +67,7 @@ function expandHome(value) {
 
 function parseArgs(argv) {
   const options = {
+    client: 'antigravity',
     config: null,
     workspace: null,
     name: 'dsh',
@@ -77,7 +88,8 @@ function parseArgs(argv) {
     if (arg === '--help' || arg === '-h') {
       console.log(HELP);
       process.exit(0);
-    } else if (arg === '--config') options.config = path.resolve(expandHome(value()));
+    } else if (arg === '--client') options.client = value().toLowerCase();
+    else if (arg === '--config') options.config = path.resolve(expandHome(value()));
     else if (arg === '--workspace') options.workspace = path.resolve(expandHome(value()));
     else if (arg === '--name') options.name = value();
     else if (arg === '--timeout') {
@@ -88,8 +100,7 @@ function parseArgs(argv) {
     } else if (arg === '--node') {
       const raw = expandHome(value());
       options.node = raw.includes('/') || raw.includes('\\') || /^[A-Za-z]:/.test(raw) ? path.resolve(raw) : raw;
-    }
-    else if (arg === '--env') {
+    } else if (arg === '--env') {
       const pair = value();
       const separator = pair.indexOf('=');
       if (separator <= 0) fail('--env expects KEY=VALUE');
@@ -99,20 +110,47 @@ function parseArgs(argv) {
     else fail(`unknown option: ${arg}\n\n${HELP}`);
   }
   if (!/^[A-Za-z0-9._-]+$/.test(options.name)) fail(`--name must contain only letters, digits, ".", "_", and "-"`);
+  const supported = ['antigravity', 'claude-desktop', 'cursor', 'vscode', 'generic'];
+  if (!supported.includes(options.client)) fail(`--client must be one of ${supported.join(', ')}`);
   return options;
 }
 
 const options = parseArgs(process.argv.slice(2));
 
-let configPath;
-if (options.workspace) {
-  if (!existsSync(options.workspace)) fail(`workspace does not exist: ${options.workspace}`);
-  configPath = path.join(options.workspace, '.agents', 'mcp_config.json');
-} else {
-  configPath = options.config || path.join(homedir(), '.gemini', 'config', 'mcp_config.json');
+function defaultConfigPath() {
+  switch (options.client) {
+    case 'claude-desktop': {
+      if (IS_WIN) return path.join(process.env.APPDATA || path.join(homedir(), 'AppData', 'Roaming'), 'Claude', 'claude_desktop_config.json');
+      if (platform() === 'darwin') return path.join(homedir(), 'Library', 'Application Support', 'Claude', 'claude_desktop_config.json');
+      return path.join(homedir(), '.config', 'Claude', 'claude_desktop_config.json');
+    }
+    case 'cursor':
+      return path.join(homedir(), '.cursor', 'mcp.json');
+    case 'vscode': {
+      if (!options.workspace) fail('--client vscode requires --workspace <dir>');
+      return path.join(options.workspace, '.vscode', 'mcp.json');
+    }
+    case 'generic':
+      if (!options.config) fail('--client generic requires --config <path>');
+      return options.config;
+    case 'antigravity':
+    default:
+      return options.workspace
+        ? path.join(options.workspace, '.agents', 'mcp_config.json')
+        : path.join(homedir(), '.gemini', 'config', 'mcp_config.json');
+  }
 }
 
-let config = { mcpServers: {} };
+const rootKey = options.client === 'vscode' ? 'servers' : 'mcpServers';
+let configPath;
+if (options.config) {
+  configPath = options.config;
+} else {
+  if (options.workspace && !existsSync(options.workspace)) fail(`workspace does not exist: ${options.workspace}`);
+  configPath = defaultConfigPath();
+}
+
+let config = { [rootKey]: {} };
 let existingMode = 0o644;
 const configExists = existsSync(configPath);
 if (configExists) {
@@ -123,8 +161,10 @@ if (configExists) {
     fail(`${configPath} is not valid JSON (${error.message}); refusing to overwrite it`);
   }
   if (!config || typeof config !== 'object' || Array.isArray(config)) fail(`${configPath} does not contain a JSON object`);
-  if (config.mcpServers !== undefined && typeof config.mcpServers !== 'object') fail(`${configPath} has a non-object mcpServers`);
-  config.mcpServers = config.mcpServers || {};
+  if (config[rootKey] !== undefined && (typeof config[rootKey] !== 'object' || Array.isArray(config[rootKey]))) {
+    fail(`${configPath} has a non-object ${rootKey}`);
+  }
+  config[rootKey] = config[rootKey] || {};
   existingMode = statSync(configPath).mode & 0o777;
 }
 
@@ -133,13 +173,13 @@ if (options.remove) {
     console.log(`Nothing to remove: ${configPath} does not exist`);
     process.exit(0);
   }
-  delete config.mcpServers[options.name];
+  delete config[rootKey][options.name];
 } else {
   if (!existsSync(SERVER_PATH)) fail(`server.mjs is missing next to the installer: ${SERVER_PATH}`);
   if (options.node && (options.node.includes('/') || options.node.includes('\\')) && !existsSync(options.node)) {
     fail(`--node does not exist: ${options.node}`);
   }
-  config.mcpServers[options.name] = buildEntry({
+  config[rootKey][options.name] = buildEntry({
     name: options.name,
     node: options.node || undefined,
     serverPath: SERVER_PATH,
@@ -172,7 +212,13 @@ if (options.remove) {
 }
 if (backup) console.log(`Backup: ${backup}`);
 if (!options.remove) {
-  console.log(JSON.stringify({ [options.name]: config.mcpServers[options.name] }, null, 2));
+  console.log(JSON.stringify({ [options.name]: config[rootKey][options.name] }, null, 2));
 }
-console.log(`\nNext: restart the server in Antigravity:`);
-console.log(`  Customizations -> Installed -> MCP Servers -> ${options.name} -> Restart`);
+const restart = {
+  antigravity: `Customizations -> Installed -> MCP Servers -> ${options.name} -> Restart`,
+  'claude-desktop': 'Quit and reopen Claude Desktop',
+  cursor: 'Reload the window / restart Cursor',
+  vscode: 'Reload the VS Code window',
+  generic: 'Restart the MCP client',
+}[options.client];
+console.log(`\nNext: ${restart}`);

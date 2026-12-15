@@ -52,6 +52,11 @@ node install.mjs
 
 # Or only for one workspace
 node install.mjs --workspace /path/to/repo
+
+# Other MCP clients
+node install.mjs --client claude-desktop
+node install.mjs --client cursor
+node install.mjs --client vscode --workspace /path/to/repo
 ```
 
 Restart the MCP server:
@@ -73,10 +78,10 @@ node server.mjs --list-agents
 | Tool | What it does |
 |---|---|
 | `agent_list` | Show every worker: id, availability, version, install/auth hint, capabilities. |
-| `agent_delegate` | Route one task: `agent` (required), `task` (required), `cwd`, `session_id`, `permission_mode`, `add_dirs`, `model`, `wait_seconds`. Blocks until done or the wait expires. |
+| `agent_delegate` | Route one task: `agent` (required; a worker id or `auto`), `task` (required), `cwd`, `session_id`, `permission_mode`, `add_dirs`, `model`, `idempotency_key`, `wait_seconds`. Blocks until done or the wait expires. |
 | `agent_status` | Read a run by `run_id`: state, events, tool activity, final answer, `session_id`. |
 | `agent_cancel` | Kill the worker process tree. |
-| `agent_doctor` | Diagnose one worker (`agent: "codex"`) or all workers. |
+| `agent_doctor` | Diagnose one worker (`agent: "codex"`) or all workers; `probe: true` checks Codex login, Doubao CDP, Gemini credentials. |
 | `dsh_delegate`, `dsh_status`, `dsh_cancel`, `dsh_doctor` | Legacy aliases fixed to DeepSeek Harness. |
 
 A completed run returns a normalized block:
@@ -96,7 +101,7 @@ reason: completed
 DONE
 ```
 
-Failures return `isError: true` plus the agent's reason and stderr tail.
+Failures return `isError: true` plus the agent's reason, `error_kind` (`auth`, `quota_or_rate_limit`, `permission`, `context`, `timeout`, `spawn`, `crash`, `agent_error`), an actionable hint, and the stderr tail.
 
 ## Routing examples
 
@@ -114,6 +119,26 @@ Rules that keep routing sane:
 - Always pass an absolute `cwd`.
 - Give a self-contained brief (goal, constraints, acceptance checks).
 - Ask the worker what it changed and what it verified; then verify yourself.
+
+## Auto routing
+
+`agent: "auto"` lets the connector choose:
+
+- research / docs / news / 调研 → `doubao`, `hermes`, `codex`
+- review / audit / second opinion → `hermes`, `codex`, `dsh`
+- implementation / fix / refactor → `codex`, `claude`, `codebuddy`, `dsh`
+- tests / verification → `dsh`, `codex`, `claude`
+- everything else → `codex`, `dsh`, `claude`, `hermes`, `doubao`
+
+Unavailable workers are skipped. If a worker fails before doing any work with `spawn`, `auth` or `quota_or_rate_limit`, the connector tries the next candidate and reports the attempts:
+
+```
+=== ROUTER ===
+auto: codex: failed (auth) -> claude: completed
+chosen: claude
+```
+
+A failure after tool calls never falls back (the next worker could conflict with partial edits).
 
 ## Sessions
 
@@ -159,6 +184,11 @@ agent_cancel(run_id)                                 -> stop
 ```
 
 `DSH_CONNECTOR_MAX_RUN_SECONDS` (default 3600) kills a run that exceeds the cap.
+`DSH_CONNECTOR_MAX_CONCURRENT_RUNS` (default 4) rejects a new run when too many are live.
+
+Run metadata is persisted under `DSH_CONNECTOR_STATE_DIR` (default `~/.dsh-connector/runs/`), so `agent_status` can still read a completed/failed run after the MCP server restarts. Runs that were live during a restart are reported as `lost` / `error_kind: connector_restart`.
+
+Reusing `idempotency_key` returns the earlier run instead of spawning a duplicate worker.
 
 ## Configuration
 
@@ -178,6 +208,9 @@ agent_cancel(run_id)                                 -> stop
 | `DSH_CONNECTOR_DEFAULT_CWD` | process cwd | Default `cwd` when a call omits it. |
 | `DSH_CONNECTOR_ALLOWED_ROOTS` | unrestricted | `:`/`;`-separated roots the `cwd`/`add_dirs` must stay inside. |
 | `DSH_CONNECTOR_MAX_RUN_SECONDS` | `3600` | Hard cap per run. |
+| `DSH_CONNECTOR_MAX_CONCURRENT_RUNS` | `4` | Reject new runs above this many live workers. |
+| `DSH_CONNECTOR_STATE_DIR` | `~/.dsh-connector` | Run metadata for `agent_status` after restart. |
+| `DSH_CONNECTOR_ALLOW_DANGER` | unset | `1` permits `permission_mode: danger-full-access`; otherwise it is blocked. |
 
 Per-agent task limits: `doubao` 8,000 chars (argv), `claude`/`codebuddy`/`gemini`/`hermes` 16,000 (argv), `dsh`/`codex` 200,000 (stdin). Longer briefs belong in a file in `cwd`.
 
@@ -215,6 +248,10 @@ The connector does not attach to the desktop app window you have open. DSH's des
 - **One turn per call.** Use `session_id` where supported; don't reuse a live session concurrently.
 - **Event detail varies.** DSH and Codex expose rich streams; plain-text agents (Hermes) report only the final answer.
 - **Security.** A delegated worker can run code and edit files; scope it with permissions and allowed roots.
+
+## Verification
+
+`docs/verification.md` records what was live-tested, on which versions and dates, versus what is covered only by stub tests.
 
 ## Development
 

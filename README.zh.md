@@ -52,6 +52,11 @@ node install.mjs
 
 # 或只给某个工作区
 node install.mjs --workspace /path/to/repo
+
+# 其它 MCP 客户端
+node install.mjs --client claude-desktop
+node install.mjs --client cursor
+node install.mjs --client vscode --workspace /path/to/repo
 ```
 
 在 Antigravity 里重载：**Customizations → Installed → MCP Servers → `dsh` → Restart**。
@@ -71,10 +76,10 @@ node server.mjs --list-agents
 | 工具 | 作用 |
 |---|---|
 | `agent_list` | 列出所有 worker：id、可用性、版本、安装/登录提示、能力 |
-| `agent_delegate` | 路由一个任务：`agent`（必填）、`task`（必填）、`cwd`、`session_id`、`permission_mode`、`add_dirs`、`model`、`wait_seconds` |
+| `agent_delegate` | 路由一个任务：`agent`（必填；worker id 或 `auto`）、`task`（必填）、`cwd`、`session_id`、`permission_mode`、`add_dirs`、`model`、`idempotency_key`、`wait_seconds` |
 | `agent_status` | 按 `run_id` 查状态、事件、工具调用、最终答复、`session_id` |
 | `agent_cancel` | 杀掉 worker 进程树 |
-| `agent_doctor` | 诊断一个 worker（`agent: "codex"`）或全部 |
+| `agent_doctor` | 诊断一个 worker（`agent: "codex"`）或全部；`probe: true` 会查 Codex 登录、豆包 CDP、Gemini 凭据 |
 | `dsh_*` | 旧的 DeepSeek Harness 专用别名，仍然可用 |
 
 完成时返回统一格式：
@@ -94,7 +99,7 @@ reason: completed
 DONE
 ```
 
-失败返回 `isError: true`，并带 agent 的 reason 和 stderr 尾部。
+失败返回 `isError: true`，并带 agent 的 reason、`error_kind`（`auth`、`quota_or_rate_limit`、`permission`、`context`、`timeout`、`spawn`、`crash`、`agent_error`）、可执行提示和 stderr 尾部。
 
 ## 路由示例
 
@@ -112,6 +117,26 @@ DONE
 - 永远传绝对 `cwd`。
 - 给完整 brief（目标、约束、验收标准）。
 - 让 worker 汇报改了什么、验了什么，然后你自己复核。
+
+## 自动路由
+
+`agent: "auto"` 让连接器自己挑：
+
+- 调研 / 文档 / 新闻 / 查资料 → `doubao`、`hermes`、`codex`
+- 审查 / 复盘 / 第二意见 → `hermes`、`codex`、`dsh`
+- 实现 / 修复 / 重构 → `codex`、`claude`、`codebuddy`、`dsh`
+- 测试 / 校验 → `dsh`、`codex`、`claude`
+- 其它 → `codex`、`dsh`、`claude`、`hermes`、`doubao`
+
+不可用的 worker 会跳过。如果 worker 在**动手之前**以 `spawn`、`auth`、`quota_or_rate_limit` 失败，连接器会换下一个，并报告尝试过程：
+
+```
+=== ROUTER ===
+auto: codex: failed (auth) -> claude: completed
+chosen: claude
+```
+
+已经开始调用工具后才失败，不会自动回退——下一个 worker 可能和半成品改动冲突。
 
 ## 会话续接
 
@@ -157,6 +182,11 @@ agent_cancel(run_id)                                 -> 停止
 ```
 
 `DSH_CONNECTOR_MAX_RUN_SECONDS`（默认 3600）会强杀超时任务。
+`DSH_CONNECTOR_MAX_CONCURRENT_RUNS`（默认 4）在并发过多时拒绝新任务。
+
+运行元数据会写到 `DSH_CONNECTOR_STATE_DIR`（默认 `~/.dsh-connector/runs/`），所以 MCP 服务重启后 `agent_status` 仍能查已完成/失败的任务；重启时还在跑的任务标记为 `lost` / `error_kind: connector_restart`。
+
+重复使用 `idempotency_key` 会直接返回之前那次运行，不会重复起 worker。
 
 ## 环境变量
 
@@ -176,6 +206,9 @@ agent_cancel(run_id)                                 -> 停止
 | `DSH_CONNECTOR_DEFAULT_CWD` | 进程 cwd | 省略 `cwd` 时的默认目录 |
 | `DSH_CONNECTOR_ALLOWED_ROOTS` | 不限制 | `:`/`;` 分隔的允许根目录 |
 | `DSH_CONNECTOR_MAX_RUN_SECONDS` | `3600` | 单个任务硬超时 |
+| `DSH_CONNECTOR_MAX_CONCURRENT_RUNS` | `4` | 超过这个并发数就拒绝新任务 |
+| `DSH_CONNECTOR_STATE_DIR` | `~/.dsh-connector` | 运行元数据，供重启后 `agent_status` 查询 |
+| `DSH_CONNECTOR_ALLOW_DANGER` | 未设 | 设为 `1` 才允许 `danger-full-access`，否则直接拒绝 |
 
 单任务长度限制：`doubao` 8,000 字符（argv），`claude`/`codebuddy`/`gemini`/`hermes` 16,000，`dsh`/`codex` 200,000（stdin）。更长的 brief 写进 `cwd` 里的文件。
 
@@ -213,6 +246,10 @@ agent_cancel(run_id)                                 -> 停止
 - **一次调用一个 turn**；支持续接的用 `session_id`，不要并发复用同一会话。
 - **事件详细度不同**：DSH/Codex 有丰富事件流，Hermes 纯文本只有最终答复。
 - **安全**：worker 能执行代码、改文件；用权限和允许根目录收边界。
+
+## 验证
+
+`docs/verification.md` 记录了哪些 worker 在什么版本/日期实机验证过，哪些只有 stub 测试。
 
 ## 开发
 
