@@ -56,8 +56,8 @@ try {
   check('entry points at server.mjs', path.basename(entry.args[0]) === 'server.mjs', entry.args[0]);
   check('entry records the timeout', entry.timeoutSeconds === 120);
   check(
-    'entry eagers all four tools',
-    ['dsh_delegate', 'dsh_status', 'dsh_cancel', 'dsh_doctor'].every((tool) => entry.tools?.[tool]?.eager === true),
+    'entry eagers the generic agent tools',
+    ['agent_delegate', 'agent_list', 'agent_status', 'agent_cancel', 'agent_doctor'].every((tool) => entry.tools?.[tool]?.eager === true),
   );
   check(
     'installer writes a backup',

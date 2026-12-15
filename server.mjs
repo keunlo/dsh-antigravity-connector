@@ -18,9 +18,19 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { buildEntry } from './lib/entry.mjs';
+import { PARSERS } from './lib/parsers.mjs';
+import {
+  agentMeta,
+  allAgentIds,
+  detectAgent,
+  externalAdapter,
+  listExternalAgents,
+  resolveAgentId,
+  resolvePermissionMode,
+} from './lib/agents.mjs';
 
 const SERVER_NAME = 'dsh-connector';
-const SERVER_VERSION = '1.0.0';
+const SERVER_VERSION = '2.0.0';
 const PROTOCOL_VERSION = '2025-06-18';
 const IS_WIN = platform() === 'win32';
 const IS_MAC = platform() === 'darwin';
@@ -31,11 +41,11 @@ const MAX_RUNS = 50;
 const DEFAULT_MAX_RUN_SECONDS = 3600;
 
 const INSTRUCTIONS = [
-  'DeepSeek Harness (DSH) is a local coding agent on this machine.',
-  'Delegate complete tasks to it with dsh_delegate instead of doing the work yourself: it can run commands, read and edit files, search the web, and use installed skills.',
-  'Give it a self-contained brief (goal, constraints, absolute paths, acceptance checks) and ask it to report what it changed and what it verified.',
-  'Long runs: call dsh_delegate with wait_seconds=0 and poll dsh_status, or raise wait_seconds. Continue the same conversation by passing the returned session_id with the same cwd.',
-  'Verify DSH\'s changes yourself (git diff, tests) before reporting back to the user.',
+  'This connector routes work to several local coding agents on this machine: DeepSeek Harness, Codex/ChatGPT, WorkBuddy/CodeBuddy, Claude Code, Gemini CLI, Hermes, and Doubao (豆包).',
+  'Call agent_list to see which workers are installed, then delegate complete tasks with agent_delegate(agent=..., task=..., cwd=...) instead of doing the work yourself.',
+  'Give each worker a self-contained brief: goal, constraints, absolute paths, acceptance checks, and a request to report what it changed and what it verified.',
+  'Long runs: use wait_seconds=0 then poll agent_status. Continue a conversation by passing the returned session_id with the same cwd where the agent supports it.',
+  'Verify the worker\'s changes yourself (git diff, tests) before reporting back to the user.',
 ].join(' ');
 
 const runs = new Map();
@@ -450,10 +460,13 @@ function startRun(options) {
 
   const run = {
     id,
+    agent: 'dsh',
+    agentLabel: 'DeepSeek Harness',
     cwd: options.cwd,
     sessionId: options.sessionId ?? null,
     permissionMode: options.permissionMode ?? null,
     approvalPolicy: options.approvalPolicy ?? null,
+    model: null,
     startedAt: Date.now(),
     endedAt: null,
     status: 'running',
@@ -551,6 +564,187 @@ function startRun(options) {
   return run;
 }
 
+function startAgentRun(adapter, options) {
+  const spec = detectAgent(adapter.id);
+  if (!spec.available) {
+    throw new InputError(`${adapter.label} is not available. ${spec.hint || ''}`);
+  }
+  let built;
+  try {
+    built = adapter.build(options, spec);
+  } catch (error) {
+    throw new InputError(`${adapter.label}: ${error.message}`);
+  }
+
+  const id = `run-${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
+  const env = { ...process.env, ...spec.env, ...(built.env || {}) };
+  delete env.DSH_PROFILE;
+  delete env.DSH_NODE_EXECUTABLE;
+  if (!(spec.env && spec.env.ELECTRON_RUN_AS_NODE)) delete env.ELECTRON_RUN_AS_NODE;
+
+  let cap;
+  try {
+    cap = maxRunSeconds();
+  } catch (error) {
+    throw new InputError(error.message);
+  }
+
+  const run = {
+    id,
+    agent: adapter.id,
+    agentLabel: adapter.label,
+    cwd: options.cwd,
+    sessionId: options.sessionId ?? null,
+    permissionMode: options.permissionMode ?? null,
+    approvalPolicy: options.approvalPolicy ?? null,
+    model: options.model ?? null,
+    startedAt: Date.now(),
+    endedAt: null,
+    status: 'running',
+    exitCode: null,
+    events: [],
+    eventCount: 0,
+    toolCount: 0,
+    toolCounts: {},
+    toolCalls: [],
+    stderr: [],
+    stdoutText: '',
+    stdoutNoise: [],
+    lastText: null,
+    errors: [],
+    final: null,
+    reason: null,
+    cancelled: false,
+    timedOut: false,
+    maxRunSeconds: cap,
+    timer: null,
+    spawnError: null,
+    onEvent: options.onEvent,
+    dshCwd: null,
+  };
+
+  let child;
+  try {
+    child = spawnCommand(built.command, built.args, {
+      cwd: run.cwd,
+      env,
+      detached: !IS_WIN,
+      stdio: ['pipe', 'pipe', 'pipe'],
+      windowsHide: true,
+    });
+  } catch (error) {
+    run.status = 'failed';
+    run.spawnError = error.message;
+    run.endedAt = Date.now();
+    registerRun(run);
+    run.settled = Promise.resolve();
+    return run;
+  }
+  run.child = child;
+  run.settled = new Promise((resolve) => {
+    run.settle = resolve;
+  });
+  registerRun(run);
+
+  const hooks = {
+    emit: (event) => eventSink(run, event),
+    status: (phase) => eventSink(run, { type: 'status', phase }),
+    session: (sessionId) => {
+      run.sessionId = sessionId;
+      eventSink(run, { type: 'session', session_id: sessionId });
+    },
+    text: (text) => {
+      const value = truncate(text, MAX_FINAL);
+      run.lastText = value;
+      eventSink(run, { type: 'text', text: truncate(text, 8 * 1024) });
+    },
+    result: (text) => {
+      run.final = truncate(text, MAX_FINAL);
+    },
+    tool: (name) => {
+      const tool = String(name || 'tool');
+      run.toolCount += 1;
+      run.toolCounts[tool] = (run.toolCounts[tool] || 0) + 1;
+      run.toolCalls.push({ tool, input: '' });
+      if (run.toolCalls.length > 200) run.toolCalls.shift();
+      eventSink(run, { type: 'tool_call', tool, input: '' });
+    },
+    error: (message) => {
+      const value = oneLine(message, 500);
+      run.errors.push(value);
+      eventSink(run, { type: 'error', message: value });
+    },
+    reason: (reason) => {
+      run.reason = reason;
+    },
+  };
+
+  const parser = PARSERS[adapter.format];
+  const collectOutput = !parser.line;
+  const stdout = createInterface({ input: child.stdout });
+  stdout.on('line', (line) => {
+    if (!line.trim()) return;
+    if (collectOutput) {
+      if (run.stdoutText.length < 4 * 1024 * 1024) run.stdoutText += `${line}\n`;
+      return;
+    }
+    try {
+      parser.line(line, hooks);
+    } catch (error) {
+      if (run.stdoutNoise.length < 50) run.stdoutNoise.push(oneLine(line, 500));
+      log(`${adapter.id} parser:`, error.message);
+    }
+  });
+
+  const stderr = createInterface({ input: child.stderr });
+  stderr.on('line', (line) => {
+    if (!line.trim()) return;
+    if (run.stderr.length >= MAX_STDERR) run.stderr.shift();
+    run.stderr.push(oneLine(line, 2000));
+  });
+
+  child.on('error', (error) => {
+    run.spawnError = error.message;
+    if (run.status === 'running') finishRun(run, -1);
+  });
+  child.on('close', (code, signal) => {
+    if (signal && run.status === 'running' && !run.cancelled) run.reason = run.reason ?? { kind: 'signal', signal };
+    try {
+      if (parser.finalize) parser.finalize(run.stdoutText, hooks, code);
+    } catch (error) {
+      log(`${adapter.id} finalize:`, error.message);
+    }
+    if (!run.final && run.lastText) run.final = run.lastText;
+    if (!run.reason) {
+      run.reason =
+        code === 0
+          ? { kind: 'completed' }
+          : {
+              kind: 'error',
+              error: { message: run.stderr.slice(-3).join(' | ') || `${adapter.label} exited with code ${code}` },
+            };
+    }
+    finishRun(run, code);
+  });
+
+  child.stdin.on('error', () => {});
+  if (typeof built.stdin === 'string') child.stdin.end(`${built.stdin}\n`);
+  else child.stdin.end();
+
+  run.timer = setTimeout(() => {
+    if (run.status !== 'running') return;
+    run.timedOut = true;
+    run.reason = {
+      kind: 'timeout',
+      error: { message: `run exceeded DSH_CONNECTOR_MAX_RUN_SECONDS=${cap}s` },
+    };
+    killTree(run);
+  }, cap * 1000);
+  run.timer.unref?.();
+
+  return run;
+}
+
 function killTree(run) {
   const child = run.child;
   run.cancelled = true;
@@ -623,7 +817,9 @@ function formatRun(run, { tail = 8, runningHint = true } = {}) {
   const lines = [];
   lines.push(`status: ${run.status}`);
   lines.push(`run_id: ${run.id}`);
+  if (run.agent) lines.push(`agent: ${run.agentLabel || run.agent}${run.agent === 'dsh' ? '' : ` (${run.agent})`}`);
   if (run.sessionId) lines.push(`session_id: ${run.sessionId}`);
+  if (run.model) lines.push(`model: ${run.model}`);
   lines.push(`cwd: ${run.cwd}`);
   if (run.permissionMode) lines.push(`permission_mode: ${run.permissionMode}`);
   if (run.approvalPolicy) lines.push(`approval_policy: ${run.approvalPolicy}`);
@@ -858,13 +1054,140 @@ const TOOLS = [
     inputSchema: { type: 'object', additionalProperties: false, properties: {} },
     annotations: { readOnlyHint: true, openWorldHint: false },
   },
+  {
+    name: 'agent_list',
+    title: 'List available worker agents',
+    description:
+      'List every worker agent this connector can reach on this machine (DeepSeek Harness, Codex/ChatGPT, WorkBuddy/CodeBuddy, Claude Code, Gemini CLI, Hermes, Doubao, aliases), with availability, version, and install/auth hints. ' +
+      'Call this first when you need to decide which agent should do the work.',
+    inputSchema: { type: 'object', additionalProperties: false, properties: {} },
+    annotations: { readOnlyHint: true, openWorldHint: false },
+  },
+  {
+    name: 'agent_delegate',
+    title: 'Delegate a task to a worker agent',
+    description:
+      'Hand a complete task to one worker agent and return its final answer. Choose the worker with the agent field: dsh (DeepSeek Harness), codex (OpenAI Codex/ChatGPT), codebuddy (WorkBuddy/CodeBuddy), claude (Claude Code), gemini (Gemini CLI), hermes (Hermes), doubao (豆包). ' +
+      'Each agent keeps its own login, model, tools and sandbox; the connector only routes the task. ' +
+      'Give a self-contained brief: goal, constraints, absolute paths, acceptance checks, and ask for a report of what changed and what was verified. ' +
+      'One turn per call. Pass session_id (and the same cwd) to continue a conversation where the agent supports it. ' +
+      'For long jobs use wait_seconds=0 and poll agent_status.',
+    inputSchema: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        agent: {
+          type: 'string',
+          enum: allAgentIds(),
+          description:
+            'Worker id. Aliases also work: gpt/chatgpt/openai -> codex, workbuddy/wb -> codebuddy, deepseek -> dsh, claude-code -> claude, google-gemini -> gemini, hermes-agent -> hermes, bytedance/豆包 -> doubao.',
+        },
+        task: {
+          type: 'string',
+          minLength: 1,
+          maxLength: 200000,
+          description: 'Complete task brief for the worker, including goal, constraints, absolute paths, and acceptance checks.',
+        },
+        cwd: {
+          type: 'string',
+          description: 'Absolute working directory (the repository). Defaults to DSH_CONNECTOR_DEFAULT_CWD or the MCP server cwd.',
+        },
+        session_id: {
+          type: 'string',
+          description: 'Session/conversation id returned by an earlier call, to continue that agent conversation. Must be used with the same cwd.',
+        },
+        permission_mode: {
+          type: 'string',
+          enum: ['read-only', 'workspace-write', 'danger-full-access', 'plan', 'default'],
+          description:
+            'Normalized permission level, mapped to each agent’s own flags. workspace-write is the safe default for code edits. Claude/CodeBuddy map to acceptEdits, Codex to --sandbox workspace-write, Gemini to auto_edit.',
+        },
+        approval_policy: {
+          type: 'string',
+          enum: ['ask', 'never'],
+          description: 'Only used by DeepSeek Harness headless. Other agents decide their own approvals.',
+        },
+        add_dirs: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Extra absolute directories the worker may use (mapped to --add-dir / --include-directories where supported).',
+        },
+        model: {
+          type: 'string',
+          description: 'Optional model override for agents that accept --model/-m. Omit to use the agent’s configured default.',
+        },
+        wait_seconds: {
+          type: 'integer',
+          minimum: 0,
+          maximum: 3600,
+          description: 'How long this call waits before returning "running" (default 240). Use 0 to start asynchronously.',
+        },
+      },
+      required: ['agent', 'task'],
+    },
+    annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: true },
+  },
+  {
+    name: 'agent_status',
+    title: 'Follow a worker-agent run',
+    description:
+      'Read the state, recent events, tool activity, and final answer of a run started by agent_delegate (or a dsh_* alias). ' +
+      'Also returns the session_id needed to continue the conversation.',
+    inputSchema: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        run_id: { type: 'string', minLength: 1, description: 'The run_id returned by agent_delegate.' },
+        tail: {
+          type: 'integer',
+          minimum: 0,
+          maximum: 50,
+          description: 'How many recent events to include (default 8).',
+        },
+      },
+      required: ['run_id'],
+    },
+    annotations: { readOnlyHint: true, openWorldHint: false },
+  },
+  {
+    name: 'agent_cancel',
+    title: 'Cancel a worker-agent run',
+    description: 'Stop a running worker process tree. The agent session log may remain, but an interrupted run may not be resumable.',
+    inputSchema: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        run_id: { type: 'string', minLength: 1, description: 'The run_id returned by agent_delegate.' },
+      },
+      required: ['run_id'],
+    },
+    annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: false },
+  },
+  {
+    name: 'agent_doctor',
+    title: 'Diagnose worker agents',
+    description:
+      'Diagnose one worker (agent field) or list every worker’s detection, command, version, capabilities, and install/auth hints. ' +
+      'Use when agent_delegate reports that an agent is unavailable or fails to start.',
+    inputSchema: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        agent: {
+          type: 'string',
+          description: 'Optional worker id or alias. Omit to diagnose all workers.',
+        },
+      },
+    },
+    annotations: { readOnlyHint: true, openWorldHint: false },
+  },
 ];
 
 function findRun(runId) {
   const run = runs.get(runId);
   if (!run) {
     throw new InputError(
-      `Unknown run_id "${runId}". Runs are tracked in memory by this connector process; if Antigravity restarted the MCP server, start a new dsh_delegate call.`,
+      `Unknown run_id "${runId}". Runs are tracked in memory by this connector process; if Antigravity restarted the MCP server, start a new agent_delegate call.`,
     );
   }
   return run;
@@ -960,8 +1283,207 @@ function doctorReport() {
   return JSON.stringify(report, null, 2);
 }
 
+function dshAvailability() {
+  try {
+    const dsh = resolveDsh();
+    const version = dshVersion(dsh);
+    return {
+      id: 'dsh',
+      label: 'DeepSeek Harness',
+      available: true,
+      command: dsh.label,
+      mode: dsh.mode,
+      version: version.version,
+      error: version.error,
+      capabilities: { resume: true, model: false, permission: true },
+    };
+  } catch (error) {
+    return {
+      id: 'dsh',
+      label: 'DeepSeek Harness',
+      available: false,
+      command: null,
+      mode: null,
+      version: null,
+      error: error.message,
+      capabilities: { resume: true, model: false, permission: true },
+    };
+  }
+}
+
+function agentListText() {
+  const rows = [dshAvailability(), ...listExternalAgents()];
+  const available = rows.filter((row) => row.available);
+  const missing = rows.filter((row) => !row.available);
+  const lines = ['Worker agents on this machine:', ''];
+  for (const row of available) {
+    lines.push(`- ${row.id.padEnd(10)} ${row.label}${row.version ? `  ${row.version}` : ''}`);
+  }
+  if (missing.length > 0) {
+    lines.push('', 'Not available:');
+    for (const row of missing) {
+      lines.push(`- ${row.id.padEnd(10)} ${row.label}: ${row.hint || row.error || 'not installed'}`);
+    }
+  }
+  lines.push(
+    '',
+    'Usage: agent_delegate(agent="<id>", task="...", cwd="/abs/repo", wait_seconds=0), then agent_status(run_id).',
+    'Aliases: gpt/chatgpt/openai -> codex, workbuddy/wb -> codebuddy, deepseek -> dsh, claude-code -> claude, google-gemini -> gemini, hermes-agent -> hermes, bytedance/豆包 -> doubao.',
+  );
+  return lines.join('\n');
+}
+
+function agentDoctor(args) {
+  if (args.agent === undefined || args.agent === null || args.agent === '') {
+    return JSON.stringify(
+      {
+        platform: platform(),
+        node: process.version,
+        agents: [dshAvailability(), ...listExternalAgents()],
+        note: 'agent_delegate routes each task to the selected agent; each agent keeps its own login and model.',
+      },
+      null,
+      2,
+    );
+  }
+  let id;
+  try {
+    id = resolveAgentId(args.agent);
+  } catch (error) {
+    throw new InputError(error.message);
+  }
+  if (id === 'dsh') return doctorReport();
+  const spec = detectAgent(id);
+  const meta = agentMeta(id);
+  return JSON.stringify(
+    {
+      id,
+      label: meta.label,
+      aliases: meta.aliases,
+      available: spec.available,
+      command: spec.available ? spec.label : null,
+      version: spec.version,
+      error: spec.error,
+      hint: spec.available ? null : spec.hint,
+      capabilities: meta.capabilities,
+      format: meta.format,
+    },
+    null,
+    2,
+  );
+}
+
+function progressHook(context, label) {
+  if (context.progressToken === undefined) return undefined;
+  let count = 0;
+  return (event) => {
+    if (event.type !== 'tool_call' && event.type !== 'status' && event.type !== 'text') return;
+    count += 1;
+    send({
+      jsonrpc: '2.0',
+      method: 'notifications/progress',
+      params: {
+        progressToken: context.progressToken,
+        progress: count,
+        message:
+          event.type === 'tool_call'
+            ? `${label}: ${event.tool}`
+            : event.type === 'status'
+              ? `${label}: ${event.phase}`
+              : `${label}: writing`,
+      },
+    });
+  };
+}
+
 async function callTool(name, args, context = {}) {
   switch (name) {
+    case 'agent_list':
+      return { content: [{ type: 'text', text: agentListText() }] };
+    case 'agent_doctor':
+      return { content: [{ type: 'text', text: agentDoctor(args) }] };
+    case 'agent_status': {
+      const run = findRun(requireString(args.run_id, 'run_id', { max: 64 }));
+      const tail = args.tail === undefined || args.tail === null ? 8 : Number(args.tail);
+      if (!Number.isInteger(tail) || tail < 0 || tail > 50) throw new InputError('tail must be an integer between 0 and 50');
+      return { content: [{ type: 'text', text: formatRun(run, { tail, runningHint: true }) }] };
+    }
+    case 'agent_cancel': {
+      const run = findRun(requireString(args.run_id, 'run_id', { max: 64 }));
+      if (run.status !== 'running') {
+        return { content: [{ type: 'text', text: `Run ${run.id} is already ${run.status}.` }] };
+      }
+      killTree(run);
+      await waitRun(run, 6);
+      return { content: [{ type: 'text', text: formatRun(run, { tail: 5, runningHint: false }) }] };
+    }
+    case 'agent_delegate': {
+      let agentId;
+      try {
+        agentId = resolveAgentId(args.agent);
+      } catch (error) {
+        throw new InputError(error.message);
+      }
+      const task = requireString(args.task, 'task');
+      const cwd = args.cwd === undefined || args.cwd === null ? defaultCwd() : absoluteDir(args.cwd, 'cwd');
+      const sid = sessionId(args.session_id);
+      const extraDirs = addDirs(args.add_dirs);
+      const wait = waitSeconds(args.wait_seconds, 240);
+      let model = null;
+      if (args.model !== undefined && args.model !== null) {
+        model = requireString(args.model, 'model', { max: 200 });
+        if (model.startsWith('-')) throw new InputError('model must not start with "-"');
+      }
+      const onEvent = progressHook(context, agentId);
+
+      let run;
+      if (agentId === 'dsh') {
+        if (model) throw new InputError('DeepSeek Harness does not accept a per-run model; configure the headless profile instead.');
+        const mode = permissionMode(args.permission_mode);
+        const approval = approvalPolicy(args.approval_policy);
+        try {
+          run = startRun({ task, cwd, sessionId: sid, permissionMode: mode, approvalPolicy: approval, addDirs: extraDirs, onEvent });
+        } catch (error) {
+          throw new InputError(error.message);
+        }
+      } else {
+        const adapter = externalAdapter(agentId);
+        if (sid && !adapter.capabilities.resume) {
+          throw new InputError(`${adapter.label} does not support session continuation; omit session_id.`);
+        }
+        const limit = adapter.maxTaskChars || 200_000;
+        if (task.length > limit) {
+          throw new InputError(
+            `${adapter.label} takes the task on its command line, so this task is too long (${task.length} > ${limit} chars). ` +
+              'Shorten the brief, put details in a file in cwd, or use agent="dsh"/"codex" which read the task from stdin.',
+          );
+        }
+        let mode;
+        try {
+          mode = resolvePermissionMode(args.permission_mode);
+        } catch (error) {
+          throw new InputError(error.message);
+        }
+        run = startAgentRun(adapter, {
+          task,
+          cwd,
+          sessionId: sid,
+          permissionMode: mode,
+          approvalPolicy: null,
+          addDirs: extraDirs,
+          model,
+          waitSeconds: wait,
+          onEvent,
+        });
+      }
+      if (context.requestId !== undefined) requestRuns.set(String(context.requestId), run.id);
+      await waitRun(run, wait);
+      if (run.status !== 'running' && context.requestId !== undefined) requestRuns.delete(String(context.requestId));
+      return {
+        content: [{ type: 'text', text: formatRun(run) }],
+        isError: run.status === 'failed' || run.status === 'cancelled',
+      };
+    }
     case 'dsh_delegate': {
       const task = requireString(args.task, 'task');
       const cwd = args.cwd === undefined || args.cwd === null ? defaultCwd() : absoluteDir(args.cwd, 'cwd');
@@ -1142,7 +1664,8 @@ const HELP = `dsh-connector ${SERVER_VERSION}
 
 Usage:
   dsh-connector                  Run the MCP stdio server (used by Antigravity).
-  dsh-connector --doctor         Print environment diagnostics as JSON.
+  dsh-connector --doctor         Print DSH environment diagnostics as JSON.
+  dsh-connector --list-agents    List worker agents available on this machine.
   dsh-connector --print-config   Print an Antigravity mcp_config.json entry for this machine.
   dsh-connector --version        Print the version.
   dsh-connector --help           Print this help.
@@ -1169,6 +1692,10 @@ function runCli() {
   }
   if (mode === '--doctor') {
     console.log(doctorReport());
+    return true;
+  }
+  if (mode === '--list-agents') {
+    console.log(agentListText());
     return true;
   }
   if (mode === '--print-config') {

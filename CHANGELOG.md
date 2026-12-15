@@ -1,5 +1,18 @@
 # Changelog
 
+## 2.0.0 — 2026-12-15
+
+Multi-agent bridge: one MCP endpoint, many workers.
+
+- New tools: `agent_list`, `agent_delegate`, `agent_status`, `agent_cancel`, `agent_doctor`.
+- Workers: DeepSeek Harness (native), OpenAI Codex/ChatGPT, WorkBuddy/CodeBuddy, Claude Code, Gemini CLI, Hermes, Doubao (豆包).
+- Normalized permission modes mapped to each CLI; per-agent model overrides; session continuation where supported.
+- Per-agent detection with install/auth hints, version probes, and `*_BIN` overrides.
+- Per-agent task length limits (argv-based CLIs) and clear errors.
+- Legacy `dsh_delegate` / `dsh_status` / `dsh_cancel` / `dsh_doctor` tools remain as aliases.
+- Multi-agent stub test suite; live-tested DSH, Codex (incl. resume) and Hermes on macOS.
+- Installer now eagers the generic agent tools; docs split into `docs/workers.md` and `docs/providers.md`.
+
 ## 1.0.0 — 2026-12-15
 
 First public release.

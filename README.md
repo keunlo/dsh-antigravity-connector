@@ -1,34 +1,45 @@
-[![CI](https://github.com/keunlo/dsh-antigravity-connector/actions/workflows/ci.yml/badge.svg)](https://github.com/keunlo/dsh-antigravity-connector/actions/workflows/ci.yml)
-
 # dsh-antigravity-connector
 
-An MCP stdio bridge that lets **Google Antigravity** (or any MCP client) act as the planner while a local **DeepSeek Harness (DSH)** agent does the work.
+[![CI](https://github.com/keunlo/dsh-antigravity-connector/actions/workflows/ci.yml/badge.svg)](https://github.com/keunlo/dsh-antigravity-connector/actions/workflows/ci.yml)
 
-- macOS, Windows, and Linux; Node.js ≥ 18; zero runtime dependencies
-- One `dsh --profile headless --json` process per run: task on stdin, newline-delimited events out, `session_id` for follow-up turns
-- Four tools: `dsh_delegate`, `dsh_status`, `dsh_cancel`, `dsh_doctor`
-- One-command registration with Antigravity, merge-safe and backed up
-- Uses the DSH you already installed and the provider/model/credentials configured for its `headless` profile — the connector never picks a model
+**One MCP endpoint that lets Google Antigravity (or any MCP client) act as the planner and hand work to several local coding agents.**
+
+Antigravity keeps the plan and verifies the result. This connector routes each task to the worker you choose:
+
+| Worker id | Agent | How it is reached | Status |
+|---|---|---|---|
+| `dsh` | DeepSeek Harness | `dsh --profile headless --json` (native NDJSON) | **Live-tested** |
+| `codex` | OpenAI Codex / ChatGPT | bundled ChatGPT Codex CLI or `codex` on PATH | **Live-tested** (incl. resume) |
+| `hermes` | Hermes Agent | `hermes -z` CLI | **Live-tested** |
+| `codebuddy` | WorkBuddy / CodeBuddy | WorkBuddy's bundled `codebuddy` CLI via Electron | Detected; CLI needs its own `/login` |
+| `doubao` | Doubao (豆包) | community `doubao-cli` + signed-in desktop app | Detected; needs `doubao cdp launch` |
+| `claude` | Claude Code | `claude` CLI | Adapter + parser tested; install the CLI |
+| `gemini` | Gemini CLI | `gemini` CLI | Adapter + parser tested; install the CLI |
+
+Aliases: `gpt`/`chatgpt`/`openai` → codex, `workbuddy`/`wb` → codebuddy, `deepseek` → dsh, `claude-code` → claude, `google-gemini` → gemini, `hermes-agent` → hermes, `bytedance`/`豆包` → doubao.
+
+- macOS, Windows, Linux; Node.js ≥ 18; zero runtime dependencies
+- One process per run; task on stdin where the CLI supports it; NDJSON/JSON streams normalized into one result shape
+- Sessions, async polling, cancellation, per-agent doctor
+- Each agent keeps its **own login, model, tools and sandbox** — the connector never chooses a model or injects credentials
+- One-command Antigravity registration with config backup
+- Legacy `dsh_delegate` / `dsh_status` / `dsh_cancel` / `dsh_doctor` tools still work
 
 ```
-Antigravity ── stdio MCP ──► dsh-connector (Node)
-                                  │ spawn
-                                  ▼
-              dsh --profile headless --json --session-id …  -
-                                  │ NDJSON: session / status / text / tool_call / final
-                                  ▼
-                     Antigravity verifies the result (diff, tests)
+Antigravity ── stdio MCP ──► dsh-connector
+                                │ agent_delegate(agent=..., task=..., cwd=...)
+          ┌─────────────────────┼─────────────────────┬──────────────┐
+          ▼                     ▼                     ▼              ▼
+    DeepSeek Harness       Codex / ChatGPT        WorkBuddy       Hermes / Doubao / Claude / Gemini
+          └─────────────────────┴─────────────────────┴──────────────┘
+                          final answer + session id back to Antigravity
 ```
-
-The connector does **not** attach to the desktop app window you have open. DSH's desktop web API is internal and version-specific; this runs a separate headless worker against the same installation and profile settings. See [Why a separate process](#why-a-separate-process).
 
 ## Requirements
 
-1. **DeepSeek Harness** on the machine:
-   - Desktop app (macOS/Windows), with the `dsh` command installed from the app menu, **or**
-   - The CLI from npm: `npm install -g @deepseek-ai/dsh`
-2. **Node.js ≥ 18** (`node --version`).
-3. A model provider configured for the **`headless`** profile. The connector does not configure providers. If `dsh headless "hi"` fails with `MISSING_CREDENTIAL`, read [docs/providers.md](docs/providers.md).
+1. **Node.js ≥ 18** (`node --version`).
+2. **At least one worker CLI** installed and signed in. Run `agent_list` (or `node server.mjs --list-agents`) to see what this machine has; unavailable workers come with install/auth hints.
+3. **DeepSeek Harness users**: the `headless` profile needs a provider. See [docs/providers.md](docs/providers.md).
 
 ## Quick start
 
@@ -39,179 +50,161 @@ cd dsh-antigravity-connector
 # Register globally (all Antigravity projects)
 node install.mjs
 
-# or register only for one workspace
+# Or only for one workspace
 node install.mjs --workspace /path/to/repo
 ```
 
-On Windows use the same command (`node install.mjs`); the installer resolves paths and escapes them in JSON. No `npm install` is required.
-
-Then restart the MCP server so Antigravity reloads it:
+Restart the MCP server:
 
 **Customizations → Installed → MCP Servers → `dsh` → Restart** (or restart Antigravity).
 
-Verify from Antigravity:
+Verify:
 
-> Run `dsh_doctor` and show me the result.
+> Run `agent_list` and tell me which workers are available.
 
 Or from a terminal:
 
 ```sh
-node server.mjs --doctor
+node server.mjs --list-agents
 ```
-
-`dsh.found: true`, a `dsh.version`, and a credential source (`credential_store` or `deepseek_env`) are what you want.
-
-## Manual configuration
-
-Print an entry tailored to this machine:
-
-```sh
-node server.mjs --print-config
-```
-
-Example (Antigravity accepts `timeoutSeconds` and per-tool `eager`):
-
-```json
-{
-  "mcpServers": {
-    "dsh": {
-      "command": "/opt/homebrew/bin/node",
-      "args": ["/abs/path/dsh-antigravity-connector/server.mjs"],
-      "timeoutSeconds": 900,
-      "tools": {
-        "dsh_delegate": { "eager": true },
-        "dsh_status": { "eager": true },
-        "dsh_cancel": { "eager": true },
-        "dsh_doctor": { "eager": true }
-      }
-    }
-  }
-}
-```
-
-Config locations:
-
-| Scope | Path |
-|---|---|
-| Global (all surfaces) | `~/.gemini/config/mcp_config.json` (Windows: `%USERPROFILE%\.gemini\config\mcp_config.json`) |
-| Workspace | `<workspace>/.agents/mcp_config.json` |
-
-`node install.mjs --remove` removes the entry and keeps a backup of the previous file.
 
 ## Tools
 
 | Tool | What it does |
 |---|---|
-| `dsh_delegate` | Starts one DSH turn. Args: `task` (required), `cwd` (absolute repo path, strongly recommended), `session_id`, `permission_mode`, `approval_policy` (`ask`/`never`), `add_dirs`, `wait_seconds` (default 240; `0` returns immediately). |
-| `dsh_status` | Reads a run by `run_id`: state, recent events, tool activity, final answer, `session_id`. |
-| `dsh_cancel` | Kills the whole DSH process tree. |
-| `dsh_doctor` | Environment diagnostics: dsh path/version, profile, credential sources, platform, safety limits. |
+| `agent_list` | Show every worker: id, availability, version, install/auth hint, capabilities. |
+| `agent_delegate` | Route one task: `agent` (required), `task` (required), `cwd`, `session_id`, `permission_mode`, `add_dirs`, `model`, `wait_seconds`. Blocks until done or the wait expires. |
+| `agent_status` | Read a run by `run_id`: state, events, tool activity, final answer, `session_id`. |
+| `agent_cancel` | Kill the worker process tree. |
+| `agent_doctor` | Diagnose one worker (`agent: "codex"`) or all workers. |
+| `dsh_delegate`, `dsh_status`, `dsh_cancel`, `dsh_doctor` | Legacy aliases fixed to DeepSeek Harness. |
 
-A completed run returns a block like:
+A completed run returns a normalized block:
 
 ```
 status: completed
 run_id: run-...
-session_id: session-...
+agent: OpenAI Codex / ChatGPT (codex)
+session_id: 01a2...
 cwd: /abs/repo
-duration: 6.9s
+duration: 15.0s
 exit_code: 0
-tool_calls: 2 (write x1, bash x1)
+tool_calls: 1 (command x1)
 reason: completed
-recent_tool_calls:
-  - write: {"file_path":"proof.txt","content":"OK"}
-  ...
 
 === FINAL ===
 DONE
 ```
 
-Failures return `isError: true` and include `reason`, DSH errors, and the stderr tail.
+Failures return `isError: true` plus the agent's reason and stderr tail.
 
-### Long runs
+## Routing examples
 
-Antigravity's default MCP tool timeout is 180 seconds. The installer writes `timeoutSeconds: 900`. For longer jobs:
+Antigravity can decide like this:
+
+> Use `agent_delegate` with `agent="codex"` to implement the React change, then `agent="dsh"` to run the full test suite. Give both the absolute repo path and ask them to report changed files and gate results. Verify with `git diff` yourself.
+
+> Use `agent="doubao"` to research the latest API docs, then `agent="codex"` to apply the change.
+
+> Use `agent="hermes"` for a second opinion on this failing test; don't let it edit files.
+
+Rules that keep routing sane:
+
+- One worker per task, one turn per call.
+- Always pass an absolute `cwd`.
+- Give a self-contained brief (goal, constraints, acceptance checks).
+- Ask the worker what it changed and what it verified; then verify yourself.
+
+## Sessions
+
+Pass back the returned `session_id` **with the same `cwd`**:
+
+| Worker | Continuation |
+|---|---|
+| `dsh` | `--session-id` (cwd-scoped) |
+| `codex` | `codex exec resume <thread_id>` |
+| `codebuddy` / `claude` | `--resume <session_id>` |
+| `doubao` | `doubao sessions send <conversationId>` |
+| `hermes` | `--resume <session_id>` (the connector does not capture a new id) |
+| `gemini` | not supported; omit `session_id` |
+
+The connector rejects `session_id` when the adapter has no resume support.
+
+## Permissions
+
+`permission_mode` is normalized and mapped to each agent's own flags:
+
+| Mode | Codex | Claude / CodeBuddy | Gemini | DSH | Hermes |
+|---|---|---|---|---|---|
+| `read-only` | `--sandbox read-only` | `--permission-mode plan` | `--approval-mode plan` | `--permission-mode read-only` | — |
+| `workspace-write` (default for codex) | `--sandbox workspace-write` | `acceptEdits` | `auto_edit` | `workspace-write` | — |
+| `danger-full-access` | `--sandbox danger-full-access` | `bypassPermissions` | `yolo` | `danger-full-access` | `--yolo` |
+| `plan` | `--sandbox read-only` | `plan` | `plan` | `read-only` | — |
+| `default` | workspace-write | agent default | agent default | agent default | — |
+
+`approval_policy` is only used by DSH (headless has no approval UI). Other agents decide their own approvals.
+
+Delegating to an agent grants the MCP client the ability to execute code on this machine. Treat the client as trusted code; use `DSH_CONNECTOR_ALLOWED_ROOTS` and `read-only` where possible.
+
+## Long runs
+
+Antigravity's default MCP timeout is 180 seconds. The installer writes `timeoutSeconds: 900`. For longer jobs:
 
 ```
-dsh_delegate(task=..., wait_seconds=0)   -> returns run_id immediately
-dsh_status(run_id=..., tail=10)          -> poll
+agent_delegate(agent=..., task=..., wait_seconds=0)  -> run_id
+agent_status(run_id=..., tail=10)                    -> poll
+agent_cancel(run_id)                                 -> stop
 ```
 
 `DSH_CONNECTOR_MAX_RUN_SECONDS` (default 3600) kills a run that exceeds the cap.
-
-### Sessions
-
-Pass back the returned `session_id` (with the **same `cwd`** — DSH sessions belong to their working directory):
-
-```
-dsh_delegate(task="Continue the failing test fix; do not touch other files",
-             session_id="session-...", cwd="/abs/repo")
-```
-
-Runs are tracked in memory; after an Antigravity or connector restart, start a new `dsh_delegate` call (the session log itself is still on disk).
 
 ## Configuration
 
 | Environment variable | Default | Meaning |
 |---|---|---|
-| `DSH_BIN` | auto | Path/name of `dsh`. A `.js`/`.mjs` path is run as `node <file>` (handy for tests). |
-| `DSH_APP` | auto | DeepSeek Harness desktop app directory for the Electron-as-Node fallback. |
-| `DSH_HOME` | `~/.dsh` | Harness home (profiles, sessions, credentials). |
-| `DSH_CONNECTOR_DEFAULT_CWD` | process cwd | Default `cwd` when a tool call omits it. |
-| `DSH_CONNECTOR_ALLOWED_ROOTS` | unrestricted | `:`/`;`-separated roots a run's `cwd` and `add_dirs` must stay inside. |
+| `DSH_BIN` | auto | DeepSeek Harness executable / JS shim. |
+| `DSH_APP` | auto | DSH desktop app directory for the Electron fallback. |
+| `DSH_HOME` | `~/.dsh` | DSH home (profiles, credentials, sessions). |
+| `CODEX_BIN` | auto | Codex CLI path (overrides the ChatGPT bundle / PATH). |
+| `CODEBUDDY_BIN` | auto | CodeBuddy CLI path. |
+| `CLAUDE_BIN` | auto | Claude Code CLI path. |
+| `GEMINI_BIN` | auto | Gemini CLI path. |
+| `HERMES_BIN` | auto | Hermes CLI path. |
+| `DOUBAO_BIN` | auto | doubao CLI path. |
+| `DSH_CONNECTOR_DEFAULT_CWD` | process cwd | Default `cwd` when a call omits it. |
+| `DSH_CONNECTOR_ALLOWED_ROOTS` | unrestricted | `:`/`;`-separated roots the `cwd`/`add_dirs` must stay inside. |
 | `DSH_CONNECTOR_MAX_RUN_SECONDS` | `3600` | Hard cap per run. |
 
-Set these in the MCP entry's `env` object (or in the environment Antigravity inherits).
-
-### `dsh` discovery order
-
-1. `DSH_BIN`
-2. `dsh` on `PATH`
-3. Common locations (`/usr/local/bin`, `/opt/homebrew/bin`, `~/.local/bin`, `%APPDATA%\npm`, …)
-4. Desktop app fallback: the app's Electron binary with `ELECTRON_RUN_AS_NODE=1` and its bundled CLI (`Contents/Resources/app.asar/.../lib/bin.js` on macOS, `resources\app.asar\...` on Windows/Linux)
+Per-agent task limits: `doubao` 8,000 chars (argv), `claude`/`codebuddy`/`gemini`/`hermes` 16,000 (argv), `dsh`/`codex` 200,000 (stdin). Longer briefs belong in a file in `cwd`.
 
 ## Platform notes
 
 | | macOS | Windows | Linux |
 |---|---|---|---|
-| `dsh` | PATH, app menu command, or Electron fallback | PATH, `dsh.cmd`, npm global, or Electron fallback | PATH or npm global (`npm i -g @deepseek-ai/dsh`) |
-| Process control | POSIX process group (`SIGTERM` → `SIGKILL`) | `taskkill /pid <pid> /T /F` | POSIX process group |
-| `.cmd` shims | n/a | `cmd /d /s /c` with verbatim quoting | n/a |
-| Node path | stable symlink preferred (`/opt/homebrew/bin/node`, …) | `node.exe` path | `node` path |
+| `dsh` | PATH, app command, Electron fallback | PATH, `dsh.cmd`, npm, Electron fallback | PATH or `npm i -g @deepseek-ai/dsh` |
+| Codex | ChatGPT bundle or PATH | PATH / `npm i -g @openai/codex` | PATH / npm |
+| WorkBuddy | bundle found automatically | PATH / `CODEBUDDY_BIN` | PATH / `CODEBUDDY_BIN` |
+| Claude / Gemini | PATH / npm | PATH / npm (`%APPDATA%\npm`) | PATH / npm |
+| Process control | POSIX process group | `taskkill /T /F` | POSIX process group |
+| `.cmd` shims | — | `cmd /d /s /c` + verbatim quoting | — |
+
+The connector is cross-platform; each **worker** still needs its own CLI to exist on that machine. macOS app bundles are auto-detected; elsewhere install the CLI or set the `*_BIN` variable.
+
+## Agent setup and auth
+
+See [docs/workers.md](docs/workers.md) for per-agent detection, login, session and caveat notes. DeepSeek Harness provider setup is in [docs/providers.md](docs/providers.md).
 
 ## Why a separate process
 
-The desktop app's HTTP/Web surface is an internal interface (cookie/token auth, non-public routes) and changes between releases; driving the window you have open from another agent is brittle. This connector runs a **background headless worker** that shares the same installation, the same `DSH_HOME`, and the same profile provider/model/credentials. Your desktop session is not interrupted.
-
-If you need tasks to appear in the desktop window, that requires a different, unsupported integration.
-
-## Security
-
-Delegating to DSH means granting the MCP client the ability to execute code and edit files on this machine. Treat the Antigravity client as trusted code.
-
-- Set `DSH_CONNECTOR_ALLOWED_ROOTS` to bound which directories can be used.
-- Use `permission_mode: "read-only"` for investigation, or `workspace-write` for edits.
-- DSH's own sandbox and approval rules still apply; the connector does not bypass them.
-- Antigravity's `mcp(dsh/*)` permission rules control which tools may run without asking.
+The connector does not attach to the desktop app window you have open. DSH's desktop web API is internal and version-specific; Codex, WorkBuddy, Claude and Doubao expose CLI or local-runtime surfaces instead. Each delegated run is a child process sharing the same install and config, so your open windows are not interrupted.
 
 ## Limitations
 
-- **No live UI.** Headless emits events; follow progress with `dsh_status`.
-- **One turn per call.** Use `session_id` for follow-ups; do not reuse a live session concurrently.
-- **Events are a projection.** `--json` truncates long strings to 8 KiB; the final answer is not truncated.
-- **Run history is in-memory.** `dsh_status` cannot see a run started by a previous connector process.
-- **Provider setup is DSH's job.** The connector never injects a model or key.
-
-## Troubleshooting
-
-| Symptom | Fix |
-|---|---|
-| `dsh.found: false` | Install the `dsh` command (app menu or npm), or set `DSH_BIN`. On Linux, `npm install -g @deepseek-ai/dsh`. |
-| `MISSING_CREDENTIAL` / `no API key` | Configure the headless profile's provider: [docs/providers.md](docs/providers.md). |
-| Tools don't appear in Antigravity | Restart the server in **Customizations → Installed → MCP Servers**; check the JSON with `node server.mjs --print-config`. |
-| `Unknown run_id` | The connector restarted; start a new `dsh_delegate` call. |
-| Windows: dsh not found | Point `DSH_BIN` at `...\dsh.cmd`; the connector runs it through `cmd /c`. |
-| Tool call times out | Use `wait_seconds: 0` + `dsh_status`, and keep `timeoutSeconds` high. |
+- **Not every worker is live-tested on every OS.** The routing layer and parsers are covered by CI on Ubuntu/macOS/Windows; the CLIs themselves must be installed and authenticated.
+- **GUI-only apps need their CLI bridge.** Doubao needs `doubao cdp launch` and the app signed in; WorkBuddy's CLI has a separate login from the app.
+- **One turn per call.** Use `session_id` where supported; don't reuse a live session concurrently.
+- **Event detail varies.** DSH and Codex expose rich streams; plain-text agents (Hermes) report only the final answer.
+- **Security.** A delegated worker can run code and edit files; scope it with permissions and allowed roots.
 
 ## Development
 
@@ -219,7 +212,7 @@ Delegating to DSH means granting the MCP client the ability to execute code and 
 npm test
 ```
 
-The suite uses a stub `dsh` (no model calls): MCP handshake, delegate, session resume, async polling, cancel, failure propagation, bad paths, doctor, installer merge/idempotency/remove/invalid JSON.
+The suite uses stub CLIs (no model calls): MCP lifecycle, DSH, Codex + resume, WorkBuddy, Claude, Gemini, Hermes, Doubao, errors, task limits, installer merge/idempotency/remove/invalid JSON.
 
 GitHub Actions runs the same suite on Ubuntu, macOS, and Windows with Node 18/22/24.
 
