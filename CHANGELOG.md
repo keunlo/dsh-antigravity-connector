@@ -10,7 +10,7 @@ Multi-agent bridge: one MCP endpoint, many workers.
 - Per-agent detection with install/auth hints, version probes, and `*_BIN` overrides.
 - Per-agent task length limits (argv-based CLIs) and clear errors.
 - Legacy `dsh_delegate` / `dsh_status` / `dsh_cancel` / `dsh_doctor` tools remain as aliases.
-- Multi-agent stub test suite; live-tested DSH, Codex (incl. resume) and Hermes on macOS.
+- Multi-agent stub test suite; live-tested DSH, Codex (incl. resume), Hermes and Doubao on macOS.
 - Installer now eagers the generic agent tools; docs split into `docs/workers.md` and `docs/providers.md`.
 
 ## 1.0.0 — 2026-12-15

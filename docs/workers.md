@@ -92,8 +92,8 @@ adapter uses the community [`doubao-cli`](https://www.npmjs.com/package/doubao-c
 - Caveats: the desktop app must stay open and signed in; `waiting_input`
   responses must be answered in the app; the task travels on the command line
   (8,000 character limit).
-- Verified: CLI detection live; the JSON parser is covered by the stub test
-  suite. A full desktop run requires `doubao cdp launch` on your machine.
+- Verified live: yes, after `doubao cdp launch` (returns `conversationId` and the
+  reply; the conversation is visible in the app).
 
 ## Adding another agent
 

@@ -12,7 +12,7 @@ Antigravity 负责规划与验收，连接器负责把任务路由给你选的 w
 | `codex` | OpenAI Codex / ChatGPT | ChatGPT 内置 Codex CLI 或 PATH 里的 `codex` | **实机验证**（含续会话） |
 | `hermes` | Hermes Agent | `hermes -z` CLI | **实机验证** |
 | `codebuddy` | WorkBuddy / CodeBuddy | WorkBuddy 内置 `codebuddy` CLI（Electron 启动） | 已探测；CLI 需自己 `/login` |
-| `doubao` | 豆包 | 社区 `doubao-cli` + 已登录桌面端 | 已探测；需 `doubao cdp launch` |
+| `doubao` | 豆包 | 社区 `doubao-cli` + 已登录桌面端 | **实机验证**（`doubao cdp launch` 后） |
 | `claude` | Claude Code | `claude` CLI | 适配器/解析器已测；装 CLI 即用 |
 | `gemini` | Gemini CLI | `gemini` CLI | 适配器/解析器已测；装 CLI 即用 |
 

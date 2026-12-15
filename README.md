@@ -12,7 +12,7 @@ Antigravity keeps the plan and verifies the result. This connector routes each t
 | `codex` | OpenAI Codex / ChatGPT | bundled ChatGPT Codex CLI or `codex` on PATH | **Live-tested** (incl. resume) |
 | `hermes` | Hermes Agent | `hermes -z` CLI | **Live-tested** |
 | `codebuddy` | WorkBuddy / CodeBuddy | WorkBuddy's bundled `codebuddy` CLI via Electron | Detected; CLI needs its own `/login` |
-| `doubao` | Doubao (豆包) | community `doubao-cli` + signed-in desktop app | Detected; needs `doubao cdp launch` |
+| `doubao` | Doubao (豆包) | community `doubao-cli` + signed-in desktop app | **Live-tested** (after `doubao cdp launch`) |
 | `claude` | Claude Code | `claude` CLI | Adapter + parser tested; install the CLI |
 | `gemini` | Gemini CLI | `gemini` CLI | Adapter + parser tested; install the CLI |
 
