@@ -12,7 +12,7 @@
 
 import { spawn, spawnSync } from 'node:child_process';
 import { createInterface } from 'node:readline';
-import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { homedir, platform } from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
@@ -20,8 +20,10 @@ import { fileURLToPath } from 'node:url';
 import { buildEntry } from './lib/entry.mjs';
 import { TOOLS } from './lib/tool-schemas.mjs';
 import { PARSERS } from './lib/parsers.mjs';
+import { redactSecrets } from './lib/redact.mjs';
 import {
   agentMeta,
+  clearAgentCache,
   detectAgent,
   externalAdapter,
   listExternalAgents,
@@ -31,16 +33,30 @@ import {
 } from './lib/agents.mjs';
 
 const SERVER_NAME = 'dsh-connector';
-const SERVER_VERSION = '2.1.0';
-const PROTOCOL_VERSION = '2025-06-18';
+const SERVER_VERSION = packageVersion();
+const SUPPORTED_PROTOCOLS = ['2025-06-18', '2025-03-26', '2024-11-05'];
+const PROTOCOL_VERSION = SUPPORTED_PROTOCOLS[0];
 const IS_WIN = platform() === 'win32';
 const IS_MAC = platform() === 'darwin';
 const MAX_FINAL = 200_000;
 const MAX_EVENTS = 2000;
 const MAX_STDERR = 200;
 const MAX_RUNS = 50;
+const MAX_IDEMPOTENCY_KEYS = 500;
+const RUN_ID_PATTERN = /^run-[0-9a-f]{12}$/;
+const PRUNE_EVERY = 20;
+const DEFAULT_KEEP_RUNS = 500;
 const DEFAULT_MAX_RUN_SECONDS = 3600;
 const DEFAULT_MAX_CONCURRENT_RUNS = 4;
+let persistCounter = 0;
+
+function packageVersion() {
+  try {
+    return JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf8')).version || '0.0.0';
+  } catch {
+    return '0.0.0';
+  }
+}
 
 const INSTRUCTIONS = [
   'This connector routes work to several local coding agents on this machine: DeepSeek Harness, Codex/ChatGPT, WorkBuddy/CodeBuddy, Claude Code, Gemini CLI, Hermes, and Doubao (豆包).',
@@ -59,10 +75,6 @@ let dshCache;
 
 function log(...parts) {
   process.stderr.write(`[dsh-connector] ${parts.join(' ')}\n`);
-}
-
-function sleep(ms) {
-  return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 function truncate(text, limit) {
@@ -319,22 +331,39 @@ function assertDangerAllowed(mode) {
 
 function stateDirectory() {
   const configured = (process.env.DSH_CONNECTOR_STATE_DIR || '').trim();
-  return configured ? expandHome(configured) : path.join(homedir(), '.dsh-connector');
+  const dir = configured ? expandHome(configured) : path.join(homedir(), '.dsh-connector');
+  return path.resolve(dir);
 }
 
-function redactSecrets(text) {
-  return String(text ?? '')
-    .replace(/\bsk-[A-Za-z0-9_-]{16,}\b/g, 'sk-***REDACTED***')
-    .replace(/\b(ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b/g, '***REDACTED***')
-    .replace(/\bgithub_pat_[A-Za-z0-9_]{20,}\b/g, '***REDACTED***')
-    .replace(/\bAKIA[0-9A-Z]{16}\b/g, '***REDACTED***')
-    .replace(/\bBearer\s+[A-Za-z0-9._~-]{12,}\b/gi, 'Bearer ***REDACTED***');
+/**
+ * Run metadata can contain whole final answers, so the state directory is
+ * private to the user (0700) and every file is written 0600.
+ */
+function runsDirectory() {
+  const base = stateDirectory();
+  mkdirSync(base, { recursive: true, mode: 0o700 });
+  const dir = path.join(base, 'runs');
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  if (!IS_WIN) {
+    // Directories created by an older version (or by umask) may still be 0755.
+    // Tighten only our own paths, never a user-configured shared directory.
+    if (base === path.join(homedir(), '.dsh-connector')) tightenMode(base);
+    tightenMode(dir);
+  }
+  return dir;
+}
+
+function tightenMode(target) {
+  try {
+    if ((statSync(target).mode & 0o777) !== 0o700) chmodSync(target, 0o700);
+  } catch {
+    /* best effort: the run still works without it */
+  }
 }
 
 function persistRun(run) {
   try {
-    const dir = path.join(stateDirectory(), 'runs');
-    mkdirSync(dir, { recursive: true });
+    const dir = runsDirectory();
     const data = {
       id: run.id,
       agent: run.agent,
@@ -356,18 +385,75 @@ function persistRun(run) {
     };
     const file = path.join(dir, `${run.id}.json`);
     const temporary = `${file}.tmp`;
-    writeFileSync(temporary, JSON.stringify(data, null, 2));
+    writeFileSync(temporary, JSON.stringify(data, null, 2), { mode: 0o600 });
     renameSync(temporary, file);
+    persistCounter += 1;
+    if (persistCounter % PRUNE_EVERY === 0) pruneRuns(dir);
   } catch (error) {
     log('could not persist run:', error.message);
   }
 }
+/** Keep the state directory bounded: drop the oldest run files past the cap. */
+function pruneRuns(dir = null) {
+  try {
+    const target = dir || path.join(stateDirectory(), 'runs');
+    if (!existsSync(target)) return;
+    const keep = keepRuns();
+    const files = readdirSync(target).filter((name) => name.endsWith('.json'));
+    if (files.length <= keep) return;
+    const stamped = files
+      .map((name) => {
+        const file = path.join(target, name);
+        try {
+          return { file, mtime: statSync(file).mtimeMs };
+        } catch {
+          return null;
+        }
+      })
+      .filter(Boolean)
+      .sort((a, b) => a.mtime - b.mtime);
+    for (const entry of stamped.slice(0, Math.max(0, stamped.length - keep))) {
+      try {
+        unlinkSync(entry.file);
+      } catch {
+        /* another instance may have removed it */
+      }
+    }
+  } catch (error) {
+    log('could not prune runs:', error.message);
+  }
+}
+
+function keepRuns() {
+  try {
+    return envInt('DSH_CONNECTOR_KEEP_RUNS', DEFAULT_KEEP_RUNS, 10, 100_000);
+  } catch {
+    return DEFAULT_KEEP_RUNS;
+  }
+}
+
+/**
+ * run_id is caller-supplied, so it is validated as a shape and the resolved
+ * file must stay inside the runs directory. Without this, a run_id such as
+ * "../../secrets" would read any readable *.json file on the machine.
+ */
+function validatedRunId(value) {
+  const id = requireString(value, 'run_id', { max: 64 });
+  if (!RUN_ID_PATTERN.test(id)) {
+    throw new InputError('run_id must look like "run-" followed by 12 hex characters (use the id returned by agent_delegate)');
+  }
+  return id;
+}
 
 function loadPersistedRun(runId) {
   try {
-    const file = path.join(stateDirectory(), 'runs', `${runId}.json`);
+    if (!RUN_ID_PATTERN.test(String(runId))) return null;
+    const dir = path.join(stateDirectory(), 'runs');
+    const file = path.join(dir, `${runId}.json`);
+    if (path.dirname(path.resolve(file)) !== path.resolve(dir)) return null;
     if (!existsSync(file)) return null;
     const data = JSON.parse(readFileSync(file, 'utf8'));
+    if (!data || typeof data !== 'object' || data.id !== runId) return null;
     const lost = data.status === 'running';
     return {
       ...data,
@@ -379,6 +465,8 @@ function loadPersistedRun(runId) {
       stderr: [],
       stdoutNoise: [],
       errors: [],
+      toolCount: data.toolCount ?? 0,
+      toolCounts: data.toolCounts ?? {},
     };
   } catch {
     return null;
@@ -796,6 +884,9 @@ function startAgentRun(adapter, options) {
     run.settle = resolve;
   });
   registerRun(run);
+  // Persist the "running" state so a connector restart can report it as lost
+  // instead of the run id silently disappearing.
+  persistRun(run);
 
   const hooks = {
     emit: (event) => eventSink(run, event),
@@ -912,6 +1003,7 @@ function killTree(run) {
         /* already gone */
       }
     }
+    scheduleForceFinish(run);
     return;
   }
   try {
@@ -934,11 +1026,35 @@ function killTree(run) {
       }
     }
   }, 4000).unref();
+  scheduleForceFinish(run);
+}
+
+/**
+ * A CLI that ignores both SIGTERM and SIGKILL (or a zombie that never emits
+ * 'close') must not leave the run stuck in "running" forever.
+ */
+function scheduleForceFinish(run) {
+  setTimeout(() => {
+    if (run.status !== 'running') return;
+    run.stderr.push('connector: run did not exit after SIGKILL; state forced to cancelled');
+    finishRun(run, null);
+  }, 15_000).unref?.();
 }
 
 async function waitRun(run, seconds) {
   if (run.status !== 'running' || seconds <= 0) return;
-  await Promise.race([run.settled, sleep(seconds * 1000)]);
+  let timer;
+  try {
+    await Promise.race([
+      run.settled,
+      new Promise((resolve) => {
+        timer = setTimeout(resolve, seconds * 1000);
+        timer.unref?.();
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
 }
 
 function elapsed(run) {
@@ -997,7 +1113,7 @@ function formatRun(run, { tail = 8, runningHint = true } = {}) {
     if (runningHint) {
       lines.push(
         '',
-        `This run is still working. Call dsh_status with run_id "${run.id}" to follow it, or dsh_cancel to stop it.`,
+        `This run is still working. Call agent_status with run_id "${run.id}" to follow it, or agent_cancel to stop it.`,
       );
     }
     if (tail > 0 && run.events.length > 0) {
@@ -1007,7 +1123,7 @@ function formatRun(run, { tail = 8, runningHint = true } = {}) {
   }
 
   if (run.status !== 'completed' && run.errors.length > 0) {
-    lines.push('', '=== DSH ERRORS ===');
+    lines.push('', '=== AGENT ERRORS ===');
     for (const error of run.errors.slice(-5)) lines.push(`- ${error}`);
   }
   if (run.status !== 'completed' && run.stderr.length > 0) {
@@ -1115,13 +1231,71 @@ function waitSeconds(value, fallback) {
 
 
 function findRun(runId) {
-  const run = runs.get(runId);
+  const id = validatedRunId(runId);
+  const run = runs.get(id);
   if (run) return run;
-  const persisted = loadPersistedRun(runId);
+  const persisted = loadPersistedRun(id);
   if (persisted) return persisted;
   throw new InputError(
-    `Unknown run_id "${runId}". This connector tracks runs in memory and under ${path.join(stateDirectory(), 'runs')}; start a new agent_delegate call.`,
+    `Unknown run_id "${id}". This connector tracks runs in memory and under ${path.join(stateDirectory(), 'runs')}; start a new agent_delegate call.`,
   );
+}
+
+/** Shared by agent_status and its legacy dsh_status alias. */
+function statusTool(args) {
+  const run = findRun(args.run_id);
+  const tail = args.tail === undefined || args.tail === null ? 8 : Number(args.tail);
+  if (!Number.isInteger(tail) || tail < 0 || tail > 50) throw new InputError('tail must be an integer between 0 and 50');
+  const isError = run.status === 'failed' || run.status === 'cancelled' || run.status === 'lost';
+  return { content: [{ type: 'text', text: formatRun(run, { tail, runningHint: true }) }], isError };
+}
+
+/** Shared by agent_cancel and its legacy dsh_cancel alias. */
+async function cancelTool(args) {
+  const run = findRun(args.run_id);
+  if (run.status !== 'running') {
+    return { content: [{ type: 'text', text: `Run ${run.id} is already ${run.status}.` }] };
+  }
+  killTree(run);
+  await waitRun(run, 6);
+  const note =
+    run.status === 'running'
+      ? '\n\nCancellation was requested but the process has not exited yet; the connector force-finishes it shortly.'
+      : '';
+  return { content: [{ type: 'text', text: formatRun(run, { tail: 5, runningHint: false }) + note }] };
+}
+
+function rememberIdempotency(key, runId) {
+  if (!key) return;
+  idempotencyKeys.set(key, runId);
+  while (idempotencyKeys.size > MAX_IDEMPOTENCY_KEYS) {
+    const oldest = idempotencyKeys.keys().next().value;
+    idempotencyKeys.delete(oldest);
+  }
+}
+
+/**
+ * Reuse the run recorded for an idempotency_key, if it still exists. Returns
+ * null when there is nothing to replay so the caller starts a fresh run.
+ */
+async function replayIdempotent(key, wait) {
+  if (!key) return null;
+  const previousId = idempotencyKeys.get(key);
+  if (!previousId) return null;
+  const previous = runs.get(previousId) || loadPersistedRun(previousId);
+  if (!previous) {
+    idempotencyKeys.delete(key);
+    return null;
+  }
+  await waitRun(previous, wait);
+  const isError = previous.status === 'failed' || previous.status === 'cancelled' || previous.status === 'lost';
+  return { content: [{ type: 'text', text: formatRun(previous) }], isError };
+}
+
+function rememberRequestRun(context, run) {
+  if (context?.requestId === undefined) return;
+  requestRuns.set(String(context.requestId), run.id);
+  if (run.status !== 'running') requestRuns.delete(String(context.requestId));
 }
 
 function envFileHasKey(file) {
@@ -1166,6 +1340,9 @@ function doctorReport() {
     default_cwd: null,
     allowed_roots: configuredAllowedRoots(),
     max_run_seconds: maxRun,
+    max_concurrent_runs: null,
+    keep_runs: keepRuns(),
+    state_dir: stateDirectory(),
     credentials: {
       deepseek_env: Boolean((process.env.DEEPSEEK_API_KEY || '').trim()),
       dsh_home_env_file: envFileHasKey(path.join(home, '.env')),
@@ -1191,6 +1368,11 @@ function doctorReport() {
     report.default_cwd = defaultCwd();
   } catch (error) {
     report.default_cwd = { error: error.message };
+  }
+  try {
+    report.max_concurrent_runs = maxConcurrentRuns();
+  } catch (error) {
+    report.max_concurrent_runs = { error: error.message };
   }
   report.headless_profile = existsSync(path.join(home, 'profiles', 'headless'));
   report.headless_patch = fileHas(headlessPatch, '- id:');
@@ -1227,10 +1409,17 @@ function doctorReport() {
       `The headless profile has a user patch; its provider, model and credentials come from ${headlessPatch}.`,
     );
   }
+  if (typeof report.default_cwd === 'string' && path.parse(report.default_cwd).root === report.default_cwd) {
+    report.hints.push(
+      'The default cwd is the filesystem root, which is a broad place for a worker to start. Point the MCP entry at a repository, ' +
+        'or set DSH_CONNECTOR_DEFAULT_CWD.',
+    );
+  }
   return JSON.stringify(report, null, 2);
 }
 
 function dshAvailability() {
+  const capabilities = { resume: true, model: false, permission: true, addDirs: true, approvalPolicy: true };
   try {
     const dsh = resolveDsh();
     const version = dshVersion(dsh);
@@ -1242,7 +1431,7 @@ function dshAvailability() {
       mode: dsh.mode,
       version: version.version,
       error: version.error,
-      capabilities: { resume: true, model: false, permission: true },
+      capabilities,
     };
   } catch (error) {
     return {
@@ -1253,9 +1442,19 @@ function dshAvailability() {
       mode: null,
       version: null,
       error: error.message,
-      capabilities: { resume: true, model: false, permission: true },
+      capabilities,
     };
   }
+}
+
+function capabilityLine(capabilities) {
+  if (!capabilities) return '';
+  const parts = [];
+  if (capabilities.resume) parts.push('resume');
+  if (capabilities.model) parts.push('model');
+  if (capabilities.addDirs) parts.push('add_dirs');
+  if (capabilities.approvalPolicy) parts.push('approval_policy');
+  return parts.length > 0 ? `  [${parts.join(', ')}]` : '';
 }
 
 function agentListText() {
@@ -1264,7 +1463,7 @@ function agentListText() {
   const missing = rows.filter((row) => !row.available);
   const lines = ['Worker agents on this machine:', ''];
   for (const row of available) {
-    lines.push(`- ${row.id.padEnd(10)} ${row.label}${row.version ? `  ${row.version}` : ''}`);
+    lines.push(`- ${row.id.padEnd(10)} ${row.label}${row.version ? `  ${row.version}` : ''}${capabilityLine(row.capabilities)}`);
     if (row.warning) lines.push(`  ! ${row.warning}`);
   }
   if (missing.length > 0) {
@@ -1277,6 +1476,7 @@ function agentListText() {
     '',
     'Usage: agent_delegate(agent="<id>", task="...", cwd="/abs/repo", wait_seconds=0), then agent_status(run_id).',
     'Aliases: gpt/chatgpt/openai -> codex, workbuddy/wb -> codebuddy, deepseek -> dsh, claude-code -> claude, google-gemini -> gemini, hermes-agent -> hermes, bytedance/豆包 -> doubao.',
+    'Results are cached per process; pass refresh=true after installing a CLI or signing in.',
   );
   return lines.join('\n');
 }
@@ -1436,6 +1636,19 @@ function launchForAgent(agentId, p) {
   if (p.sessionId && !adapter.capabilities.resume) {
     throw new InputError(`${adapter.label} does not support session continuation; omit session_id.`);
   }
+  // Silently dropping an option makes a caller believe a directory is writable
+  // or an approval policy is active when it is not. Say so instead.
+  if (p.addDirs.length > 0 && !adapter.capabilities.addDirs) {
+    throw new InputError(
+      `${adapter.label} does not accept add_dirs; pass a cwd that already contains everything the task needs, ` +
+        'or use agent="dsh"/"claude"/"codebuddy"/"gemini" which do.',
+    );
+  }
+  if (p.approvalPolicy && !adapter.capabilities.approvalPolicy) {
+    throw new InputError(
+      `approval_policy is a DeepSeek Harness option; ${adapter.label} manages approvals itself. Omit approval_policy or use agent="dsh".`,
+    );
+  }
   const limit = adapter.maxTaskChars || 200_000;
   if (p.task.length > limit) {
     throw new InputError(
@@ -1464,207 +1677,135 @@ function launchForAgent(agentId, p) {
   });
 }
 
+function delegateParams(args) {
+  const task = requireString(args.task, 'task');
+  const cwd = args.cwd === undefined || args.cwd === null ? defaultCwd() : absoluteDir(args.cwd, 'cwd');
+  const sid = sessionId(args.session_id);
+  const extraDirs = addDirs(args.add_dirs);
+  const wait = waitSeconds(args.wait_seconds, 240);
+  const approval = approvalPolicy(args.approval_policy);
+  let model = null;
+  if (args.model !== undefined && args.model !== null) {
+    model = requireString(args.model, 'model', { max: 200 });
+    if (model.startsWith('-')) throw new InputError('model must not start with "-"');
+  }
+  let idempotencyKey = null;
+  if (args.idempotency_key !== undefined && args.idempotency_key !== null) {
+    idempotencyKey = requireString(args.idempotency_key, 'idempotency_key', { max: 128 });
+  }
+  return { task, cwd, sessionId: sid, permissionMode: args.permission_mode, approvalPolicy: approval, addDirs: extraDirs, model, wait, idempotencyKey, onEvent: undefined };
+}
+
+function delegateResult(run) {
+  return {
+    content: [{ type: 'text', text: formatRun(run) }],
+    isError: run.status === 'failed' || run.status === 'cancelled',
+  };
+}
+
+/** Start one worker run, remember it for idempotency/cancellation, and wait. */
+async function runDelegate(agentId, params, context) {
+  const scoped = { ...params, onEvent: progressHook(context, agentId) };
+  const run = launchForAgent(agentId, scoped);
+  if (scoped.idempotencyKey) {
+    run.idempotencyKey = scoped.idempotencyKey;
+    rememberIdempotency(scoped.idempotencyKey, run.id);
+    persistRun(run);
+  }
+  rememberRequestRun(context, run);
+  await waitRun(run, scoped.wait);
+  if (run.status !== 'running' && context.requestId !== undefined) requestRuns.delete(String(context.requestId));
+  return delegateResult(run);
+}
+
+async function autoDelegate(params, context) {
+  if (params.sessionId) {
+    throw new InputError(
+      'auto routing cannot resume a session: session ids belong to one worker. Name that worker explicitly, or drop session_id.',
+    );
+  }
+  const available = routeCandidates(params.task).filter((id) => id === 'dsh' || detectAgent(id).available);
+  if (available.length === 0) {
+    throw new InputError('auto routing found no available worker. Run agent_list / agent_doctor to install or sign in one.');
+  }
+  const attempts = [];
+  let chosen = null;
+  for (const id of available.slice(0, 4)) {
+    const scoped = { ...params, onEvent: progressHook(context, id) };
+    let run;
+    try {
+      run = launchForAgent(id, scoped);
+    } catch (error) {
+      attempts.push(`${id}: not started (${oneLine(error.message, 200)})`);
+      continue;
+    }
+    await waitRun(run, scoped.wait);
+    attempts.push(`${id}: ${run.status}${run.errorKind ? ` (${run.errorKind})` : ''}`);
+    if (run.status === 'running' || run.status === 'completed') {
+      chosen = run;
+      break;
+    }
+    // Only fall back before the worker has touched anything.
+    if (!FALLBACK_KINDS.has(run.errorKind) || run.toolCount > 0) {
+      chosen = run;
+      break;
+    }
+  }
+  if (!chosen) throw new InputError(`auto routing failed for all candidates: ${attempts.join('; ')}`);
+  if (params.idempotencyKey) {
+    chosen.idempotencyKey = params.idempotencyKey;
+    rememberIdempotency(params.idempotencyKey, chosen.id);
+    persistRun(chosen);
+  }
+  rememberRequestRun(context, chosen);
+  const router = `\n\n=== ROUTER ===\nauto: ${attempts.join(' -> ')}\nchosen: ${chosen.agent}`;
+  return {
+    content: [{ type: 'text', text: formatRun(chosen) + router }],
+    isError: chosen.status === 'failed' || chosen.status === 'cancelled',
+  };
+}
+
+function clearDetectionCaches() {
+  clearAgentCache();
+  dshCache = undefined;
+}
+
 async function callTool(name, args, context = {}) {
   switch (name) {
     case 'agent_list':
+      if (args.refresh) clearDetectionCaches();
       return { content: [{ type: 'text', text: agentListText() }] };
     case 'agent_doctor':
+      if (args.refresh) clearDetectionCaches();
       return { content: [{ type: 'text', text: agentDoctor(args) }] };
-    case 'agent_status': {
-      const run = findRun(requireString(args.run_id, 'run_id', { max: 64 }));
-      const tail = args.tail === undefined || args.tail === null ? 8 : Number(args.tail);
-      if (!Number.isInteger(tail) || tail < 0 || tail > 50) throw new InputError('tail must be an integer between 0 and 50');
-      const isError = run.status === 'failed' || run.status === 'cancelled' || run.status === 'lost';
-      return { content: [{ type: 'text', text: formatRun(run, { tail, runningHint: true }) }], isError };
-    }
-    case 'agent_cancel': {
-      const run = findRun(requireString(args.run_id, 'run_id', { max: 64 }));
-      if (run.status !== 'running') {
-        return { content: [{ type: 'text', text: `Run ${run.id} is already ${run.status}.` }] };
-      }
-      killTree(run);
-      await waitRun(run, 6);
-      return { content: [{ type: 'text', text: formatRun(run, { tail: 5, runningHint: false }) }] };
-    }
+    case 'agent_status':
+    case 'dsh_status':
+      return statusTool(args);
+    case 'agent_cancel':
+    case 'dsh_cancel':
+      return cancelTool(args);
     case 'agent_delegate': {
       const requested = requireString(args.agent, 'agent', { max: 64 });
-      const task = requireString(args.task, 'task');
-      const cwd = args.cwd === undefined || args.cwd === null ? defaultCwd() : absoluteDir(args.cwd, 'cwd');
-      const sid = sessionId(args.session_id);
-      const extraDirs = addDirs(args.add_dirs);
-      const wait = waitSeconds(args.wait_seconds, 240);
-      const approval = approvalPolicy(args.approval_policy);
-      let model = null;
-      if (args.model !== undefined && args.model !== null) {
-        model = requireString(args.model, 'model', { max: 200 });
-        if (model.startsWith('-')) throw new InputError('model must not start with "-"');
-      }
-      let idempotencyKey = null;
-      if (args.idempotency_key !== undefined && args.idempotency_key !== null) {
-        idempotencyKey = requireString(args.idempotency_key, 'idempotency_key', { max: 128 });
-        const previousId = idempotencyKeys.get(idempotencyKey);
-        if (previousId) {
-          const previous = runs.get(previousId) || loadPersistedRun(previousId);
-          if (previous) {
-            await waitRun(previous, wait);
-            const isError = previous.status === 'failed' || previous.status === 'cancelled' || previous.status === 'lost';
-            return { content: [{ type: 'text', text: formatRun(previous) }], isError };
-          }
-        }
-      }
-
-      const params = {
-        task,
-        cwd,
-        sessionId: sid,
-        permissionMode: args.permission_mode,
-        approvalPolicy: approval,
-        addDirs: extraDirs,
-        model,
-        wait,
-        onEvent: undefined,
-        idempotencyKey,
-      };
-
-      if (requested.toLowerCase() === 'auto') {
-        const available = routeCandidates(task).filter((id) => id === 'dsh' || detectAgent(id).available);
-        if (available.length === 0) {
-          throw new InputError('auto routing found no available worker. Run agent_list / agent_doctor to install or sign in one.');
-        }
-        const attempts = [];
-        let chosen = null;
-        for (const id of available.slice(0, 4)) {
-          params.onEvent = progressHook(context, id);
-          let run;
-          try {
-            run = launchForAgent(id, params);
-          } catch (error) {
-            attempts.push(`${id}: not started (${oneLine(error.message, 200)})`);
-            continue;
-          }
-          await waitRun(run, wait);
-          attempts.push(`${id}: ${run.status}${run.errorKind ? ` (${run.errorKind})` : ''}`);
-          if (run.status === 'running' || run.status === 'completed') {
-            chosen = run;
-            break;
-          }
-          if (!FALLBACK_KINDS.has(run.errorKind) || run.toolCount > 0) {
-            chosen = run;
-            break;
-          }
-        }
-        if (!chosen) throw new InputError(`auto routing failed for all candidates: ${attempts.join('; ')}`);
-        if (idempotencyKey) {
-          idempotencyKeys.set(idempotencyKey, chosen.id);
-          chosen.idempotencyKey = idempotencyKey;
-          persistRun(chosen);
-        }
-        if (context.requestId !== undefined) requestRuns.set(String(context.requestId), chosen.id);
-        if (chosen.status !== 'running' && context.requestId !== undefined) requestRuns.delete(String(context.requestId));
-        const router = `\n\n=== ROUTER ===\nauto: ${attempts.join(' -> ')}\nchosen: ${chosen.agent}`;
-        return {
-          content: [{ type: 'text', text: formatRun(chosen) + router }],
-          isError: chosen.status === 'failed' || chosen.status === 'cancelled',
-        };
-      }
-
+      const params = delegateParams(args);
+      const replay = await replayIdempotent(params.idempotencyKey, params.wait);
+      if (replay) return replay;
+      if (requested.toLowerCase() === 'auto') return autoDelegate(params, context);
       let agentId;
       try {
         agentId = resolveAgentId(requested);
       } catch (error) {
         throw new InputError(error.message);
       }
-      params.onEvent = progressHook(context, agentId);
-      const run = launchForAgent(agentId, params);
-      if (idempotencyKey) {
-        idempotencyKeys.set(idempotencyKey, run.id);
-        run.idempotencyKey = idempotencyKey;
-        persistRun(run);
-      }
-      if (context.requestId !== undefined) requestRuns.set(String(context.requestId), run.id);
-      await waitRun(run, wait);
-      if (run.status !== 'running' && context.requestId !== undefined) requestRuns.delete(String(context.requestId));
-      return {
-        content: [{ type: 'text', text: formatRun(run) }],
-        isError: run.status === 'failed' || run.status === 'cancelled',
-      };
+      return runDelegate(agentId, params, context);
     }
     case 'dsh_delegate': {
-      const task = requireString(args.task, 'task');
-      const cwd = args.cwd === undefined || args.cwd === null ? defaultCwd() : absoluteDir(args.cwd, 'cwd');
-      const sid = sessionId(args.session_id);
-      const mode = permissionMode(args.permission_mode);
-      const approval = approvalPolicy(args.approval_policy);
-      const extraDirs = addDirs(args.add_dirs);
-      const wait = waitSeconds(args.wait_seconds, 240);
-      let idempotencyKey = null;
-      if (args.idempotency_key !== undefined && args.idempotency_key !== null) {
-        idempotencyKey = requireString(args.idempotency_key, 'idempotency_key', { max: 128 });
-        const previousId = idempotencyKeys.get(idempotencyKey);
-        if (previousId) {
-          const previous = runs.get(previousId) || loadPersistedRun(previousId);
-          if (previous) {
-            await waitRun(previous, wait);
-            const isError = previous.status === 'failed' || previous.status === 'cancelled' || previous.status === 'lost';
-            return { content: [{ type: 'text', text: formatRun(previous) }], isError };
-          }
-        }
-      }
-      assertDangerAllowed(mode);
-
-      let progressCount = 0;
-      const onEvent = context.progressToken === undefined
-        ? undefined
-        : (event) => {
-            if (event.type !== 'tool_call' && event.type !== 'status') return;
-            progressCount += 1;
-            send({
-              jsonrpc: '2.0',
-              method: 'notifications/progress',
-              params: {
-                progressToken: context.progressToken,
-                progress: progressCount,
-                message: event.type === 'tool_call' ? `DSH: ${event.tool}` : `DSH: ${event.phase}`,
-              },
-            });
-          };
-
-      let run;
-      try {
-        run = startRun({ task, cwd, sessionId: sid, permissionMode: mode, approvalPolicy: approval, addDirs: extraDirs, onEvent, idempotencyKey });
-      } catch (error) {
-        throw new InputError(error.message);
-      }
-      if (idempotencyKey) {
-        run.idempotencyKey = idempotencyKey;
-        idempotencyKeys.set(idempotencyKey, run.id);
-        persistRun(run);
-      }
-      if (context.requestId !== undefined) requestRuns.set(String(context.requestId), run.id);
-      await waitRun(run, wait);
-      if (run.status !== 'running' && context.requestId !== undefined) requestRuns.delete(String(context.requestId));
-      return {
-        content: [{ type: 'text', text: formatRun(run) }],
-        isError: run.status === 'failed' || run.status === 'cancelled',
-      };
-    }
-    case 'dsh_status': {
-      const run = findRun(requireString(args.run_id, 'run_id', { max: 64 }));
-      const tail = args.tail === undefined || args.tail === null ? 8 : Number(args.tail);
-      if (!Number.isInteger(tail) || tail < 0 || tail > 50) throw new InputError('tail must be an integer between 0 and 50');
-      const isError = run.status === 'failed' || run.status === 'cancelled' || run.status === 'lost';
-      return { content: [{ type: 'text', text: formatRun(run, { tail, runningHint: true }) }], isError };
-    }
-    case 'dsh_cancel': {
-      const run = findRun(requireString(args.run_id, 'run_id', { max: 64 }));
-      if (run.status !== 'running') {
-        return { content: [{ type: 'text', text: `Run ${run.id} is already ${run.status}.` }] };
-      }
-      killTree(run);
-      await waitRun(run, 6);
-      return { content: [{ type: 'text', text: formatRun(run, { tail: 5, runningHint: false }) }] };
+      const params = delegateParams(args);
+      const replay = await replayIdempotent(params.idempotencyKey, params.wait);
+      if (replay) return replay;
+      return runDelegate('dsh', params, context);
     }
     case 'dsh_doctor':
+      if (args.refresh) dshCache = undefined;
       return { content: [{ type: 'text', text: doctorReport() }] };
     default:
       throw new InputError(`Unknown tool: ${name}`);
@@ -1705,8 +1846,12 @@ function startMcp() {
   const isNotification = id === undefined || id === null;
 
   if (method === 'initialize') {
+    // Answer with a version we actually implement. Echoing an unknown client
+    // version would claim support for semantics we have never seen.
+    const requested = params?.protocolVersion;
+    const protocolVersion = SUPPORTED_PROTOCOLS.includes(requested) ? requested : PROTOCOL_VERSION;
     reply(id, {
-      protocolVersion: params?.protocolVersion || PROTOCOL_VERSION,
+      protocolVersion,
       capabilities: { tools: {} },
       serverInfo: { name: SERVER_NAME, version: SERVER_VERSION },
       instructions: INSTRUCTIONS,
@@ -1796,12 +1941,20 @@ Usage:
   dsh-connector --help           Print this help.
 
 Environment:
-  DSH_BIN                         Path to the 'dsh' executable (or a .js/.mjs CLI shim).
-  DSH_APP                         DeepSeek Harness desktop app directory (Electron fallback).
-  DSH_HOME                        Harness home (default: ~/.dsh).
-  DSH_CONNECTOR_DEFAULT_CWD       Default working directory for runs (default: process cwd).
-  DSH_CONNECTOR_ALLOWED_ROOTS     ${path.delimiter}-separated directories runs may use (default: unrestricted).
-  DSH_CONNECTOR_MAX_RUN_SECONDS   Kill a run after this many seconds (default: ${DEFAULT_MAX_RUN_SECONDS}).`;
+  DSH_BIN                          Path to the 'dsh' executable (or a .js/.mjs CLI shim).
+  DSH_APP                          DeepSeek Harness desktop app directory (Electron fallback).
+  DSH_HOME                         Harness home (default: ~/.dsh).
+  DSH_CONNECTOR_DEFAULT_CWD        Default working directory for runs (default: process cwd).
+  DSH_CONNECTOR_ALLOWED_ROOTS      ${path.delimiter}-separated directories runs may use (default: unrestricted).
+  DSH_CONNECTOR_MAX_RUN_SECONDS    Kill a run after this many seconds (default: ${DEFAULT_MAX_RUN_SECONDS}).
+  DSH_CONNECTOR_MAX_CONCURRENT_RUNS  Refuse new runs past this many live ones (default: ${DEFAULT_MAX_CONCURRENT_RUNS}).
+  DSH_CONNECTOR_STATE_DIR          Run metadata directory (default: ~/.dsh-connector, mode 0700).
+  DSH_CONNECTOR_KEEP_RUNS          How many run files to retain (default: ${DEFAULT_KEEP_RUNS}).
+  DSH_CONNECTOR_ALLOW_DANGER=1     Allow permission_mode=danger-full-access.
+  DSH_CONNECTOR_ALLOW_GEMINI_OAUTH=1  Allow Gemini CLI to use its own OAuth login.
+
+Per-worker overrides: DSH_BIN, CODEX_BIN, CODEBUDDY_BIN/WORKBUDDY_BIN, CLAUDE_BIN,
+GEMINI_BIN, HERMES_BIN, DOUBAO_BIN (also AGENT_<ID>_BIN).`;
 
 function runCli() {
   const argv = process.argv.slice(2);

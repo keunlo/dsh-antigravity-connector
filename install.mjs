@@ -201,8 +201,12 @@ if (existsSync(configPath)) {
   backup = `${configPath}.bak.${stamp()}`;
   copyFileSync(configPath, backup);
 }
+// Values passed with --env usually include credentials; keep such a config
+// readable only by its owner instead of inheriting 0644.
+const hasEnv = Object.keys(options.env).length > 0;
+const writeMode = hasEnv ? 0o600 : existingMode;
 const temporary = `${configPath}.tmp`;
-writeFileSync(temporary, output, { mode: existingMode });
+writeFileSync(temporary, output, { mode: writeMode });
 renameSync(temporary, configPath);
 
 if (options.remove) {
@@ -210,6 +214,7 @@ if (options.remove) {
 } else {
   console.log(`Wrote "${options.name}" to ${configPath}`);
 }
+if (hasEnv) console.log('Note: --env values are stored in this config file in plain text; keep the file private.');
 if (backup) console.log(`Backup: ${backup}`);
 if (!options.remove) {
   console.log(JSON.stringify({ [options.name]: config[rootKey][options.name] }, null, 2));
