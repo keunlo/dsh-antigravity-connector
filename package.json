@@ -1,0 +1,46 @@
+{
+  "name": "dsh-antigravity-connector",
+  "version": "1.0.0",
+  "description": "MCP bridge that lets Google Antigravity delegate tasks to a local DeepSeek Harness agent on macOS, Windows, and Linux.",
+  "type": "module",
+  "license": "MIT",
+  "bin": {
+    "dsh-connector": "server.mjs",
+    "dsh-connector-install": "install.mjs"
+  },
+  "files": [
+    "server.mjs",
+    "install.mjs",
+    "lib/",
+    "docs/",
+    "README.md",
+    "README.zh.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "start": "node server.mjs",
+    "test": "node test/e2e.mjs && node test/install.test.mjs"
+  },
+  "keywords": [
+    "mcp",
+    "model-context-protocol",
+    "antigravity",
+    "deepseek",
+    "deepseek-harness",
+    "dsh",
+    "agent",
+    "cursor",
+    "claude-code"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/keunlo/dsh-antigravity-connector.git"
+  },
+  "homepage": "https://github.com/keunlo/dsh-antigravity-connector#readme",
+  "bugs": {
+    "url": "https://github.com/keunlo/dsh-antigravity-connector/issues"
+  }
+}
