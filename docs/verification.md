@@ -41,6 +41,12 @@ v2.1 final smoke (same day, after the hardening changes): `agent="auto"` routed
 to Codex and completed in 11.4s, `agent="deepseek"` in 2.0s, `agent="doubao"`
 in 4.0s (conversation `38460553914397954`).
 
+v2.2 smoke (2026-12-15, after the security refactor): `agent="dsh"` with
+`permission_mode="read-only"` completed in 2.4s and its run stayed queryable
+from a fresh process (`run-d35e1bc72f58`); `agent="auto"` routed to Codex and
+completed in 14.7s (`run-566799429b52`), router output `auto: codex: completed`.
+Run files were created `-rw-------` and the runs directory `drwx------`.
+
 Reproduce a live smoke on a machine with the CLI installed:
 
 ```sh
