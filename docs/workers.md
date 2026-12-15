@@ -56,10 +56,11 @@ current machine's state. Set `<ID>_BIN` to point at a CLI that is not on PATH.
 ## gemini — Gemini CLI
 
 - Detection: `GEMINI_BIN` → `gemini` on PATH → common npm locations.
-- Install: `npm install -g @google/gemini-cli`, then sign in with Google.
+- Install: `npm install -g @google/gemini-cli`, then authenticate with an **API key** (`GEMINI_API_KEY`) or Vertex AI — see [stability](stability.md) for why OAuth through third-party tools is risky.
 - Run: `-p <task> --output-format json`, `--approval-mode`, optional `--model`,
   `--include-directories`.
 - Resume: not supported by this adapter; omit `session_id`.
+- Guard: without API-key/Vertex credentials the connector refuses to run Gemini unless `DSH_CONNECTOR_ALLOW_GEMINI_OAUTH=1`.
 - Verified: adapter and JSON parser are covered by the stub test suite; not
   live here (CLI absent).
 

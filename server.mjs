@@ -1316,6 +1316,7 @@ function agentListText() {
   const lines = ['Worker agents on this machine:', ''];
   for (const row of available) {
     lines.push(`- ${row.id.padEnd(10)} ${row.label}${row.version ? `  ${row.version}` : ''}`);
+    if (row.warning) lines.push(`  ! ${row.warning}`);
   }
   if (missing.length > 0) {
     lines.push('', 'Not available:');
@@ -1329,6 +1330,13 @@ function agentListText() {
     'Aliases: gpt/chatgpt/openai -> codex, workbuddy/wb -> codebuddy, deepseek -> dsh, claude-code -> claude, google-gemini -> gemini, hermes-agent -> hermes, bytedance/豆包 -> doubao.',
   );
   return lines.join('\n');
+}
+
+function hasGeminiApiAuth() {
+  if (process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY) return true;
+  if (process.env.GOOGLE_GENAI_USE_VERTEXAI === 'true' || process.env.GOOGLE_GENAI_USE_VERTEXAI === '1') return true;
+  if (process.env.GOOGLE_APPLICATION_CREDENTIALS && existsSync(process.env.GOOGLE_APPLICATION_CREDENTIALS)) return true;
+  return false;
 }
 
 function agentDoctor(args) {
@@ -1365,6 +1373,7 @@ function agentDoctor(args) {
       hint: spec.available ? null : spec.hint,
       capabilities: meta.capabilities,
       format: meta.format,
+      warning: meta.warning || null,
     },
     null,
     2,
@@ -1446,6 +1455,13 @@ async function callTool(name, args, context = {}) {
         }
       } else {
         const adapter = externalAdapter(agentId);
+        if (agentId === 'gemini' && !hasGeminiApiAuth() && process.env.DSH_CONNECTOR_ALLOW_GEMINI_OAUTH !== '1') {
+          throw new InputError(
+            'Gemini CLI is installed, but no API-key/Vertex credentials are visible. Google prohibits third-party tools ' +
+              'piggybacking Gemini CLI OAuth and has suspended accounts for it. Set GEMINI_API_KEY (AI Studio) or Vertex ' +
+              'credentials, or set DSH_CONNECTOR_ALLOW_GEMINI_OAUTH=1 to accept the risk.',
+          );
+        }
         if (sid && !adapter.capabilities.resume) {
           throw new InputError(`${adapter.label} does not support session continuation; omit session_id.`);
         }

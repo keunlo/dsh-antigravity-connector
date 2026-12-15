@@ -14,7 +14,7 @@ Antigravity 负责规划与验收，连接器负责把任务路由给你选的 w
 | `codebuddy` | WorkBuddy / CodeBuddy | WorkBuddy 内置 `codebuddy` CLI（Electron 启动） | 已探测；CLI 需自己 `/login` |
 | `doubao` | 豆包 | 社区 `doubao-cli` + 已登录桌面端 | **实机验证**（`doubao cdp launch` 后） |
 | `claude` | Claude Code | `claude` CLI | 适配器/解析器已测；装 CLI 即用 |
-| `gemini` | Gemini CLI | `gemini` CLI | 适配器/解析器已测；装 CLI 即用 |
+| `gemini` | Gemini CLI | `gemini` CLI | 适配器/解析器已测；**只能用 API key/Vertex**（OAuth 有守卫） |
 
 别名：`gpt`/`chatgpt`/`openai` → codex，`workbuddy`/`wb` → codebuddy，`deepseek` → dsh，`claude-code` → claude，`google-gemini` → gemini，`hermes-agent` → hermes，`bytedance`/`豆包` → doubao。
 
@@ -171,6 +171,8 @@ agent_cancel(run_id)                                 -> 停止
 | `GEMINI_BIN` | 自动 | Gemini CLI 路径 |
 | `HERMES_BIN` | 自动 | Hermes CLI 路径 |
 | `DOUBAO_BIN` | 自动 | doubao CLI 路径 |
+| `GEMINI_API_KEY` | — | Gemini CLI 的 AI Studio key；OAuth 守卫需要 |
+| `DSH_CONNECTOR_ALLOW_GEMINI_OAUTH` | 未设 | 设为 `1` 绕过 Gemini API key 守卫（先看 docs/stability.md） |
 | `DSH_CONNECTOR_DEFAULT_CWD` | 进程 cwd | 省略 `cwd` 时的默认目录 |
 | `DSH_CONNECTOR_ALLOWED_ROOTS` | 不限制 | `:`/`;` 分隔的允许根目录 |
 | `DSH_CONNECTOR_MAX_RUN_SECONDS` | `3600` | 单个任务硬超时 |
@@ -189,6 +191,12 @@ agent_cancel(run_id)                                 -> 停止
 | `.cmd` shim | — | `cmd /d /s /c` + verbatim 引号 | — |
 
 连接器本身跨平台；每个 **worker** 仍需要在对应机器上安装 CLI。macOS 的 App 包会自动探测，其它系统装 CLI 或设 `*_BIN`。
+
+## 稳定性与账号安全
+
+详见 [docs/stability.md](docs/stability.md)。一句话：DSH/Codex/Hermes 实机验证；Claude/Gemini 只测了解析器；WorkBuddy 需要 CLI 自己登录；豆包/WorkBuddy 属社区/桌面桥接。
+
+**Gemini**：Google 明确禁止第三方工具借 Gemini CLI 的 OAuth 访问服务。请用 `GEMINI_API_KEY`（AI Studio）或 Vertex 凭据；没有时连接器会拒绝运行 Gemini，除非设 `DSH_CONNECTOR_ALLOW_GEMINI_OAUTH=1`。
 
 ## Agent 配置与登录
 

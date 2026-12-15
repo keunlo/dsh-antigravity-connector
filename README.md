@@ -14,7 +14,7 @@ Antigravity keeps the plan and verifies the result. This connector routes each t
 | `codebuddy` | WorkBuddy / CodeBuddy | WorkBuddy's bundled `codebuddy` CLI via Electron | Detected; CLI needs its own `/login` |
 | `doubao` | Doubao (豆包) | community `doubao-cli` + signed-in desktop app | **Live-tested** (after `doubao cdp launch`) |
 | `claude` | Claude Code | `claude` CLI | Adapter + parser tested; install the CLI |
-| `gemini` | Gemini CLI | `gemini` CLI | Adapter + parser tested; install the CLI |
+| `gemini` | Gemini CLI | `gemini` CLI | Adapter + parser tested; **API key/Vertex only** (OAuth guard) |
 
 Aliases: `gpt`/`chatgpt`/`openai` → codex, `workbuddy`/`wb` → codebuddy, `deepseek` → dsh, `claude-code` → claude, `google-gemini` → gemini, `hermes-agent` → hermes, `bytedance`/`豆包` → doubao.
 
@@ -173,6 +173,8 @@ agent_cancel(run_id)                                 -> stop
 | `GEMINI_BIN` | auto | Gemini CLI path. |
 | `HERMES_BIN` | auto | Hermes CLI path. |
 | `DOUBAO_BIN` | auto | doubao CLI path. |
+| `GEMINI_API_KEY` | — | AI Studio key for Gemini CLI; required by the connector's OAuth guard. |
+| `DSH_CONNECTOR_ALLOW_GEMINI_OAUTH` | unset | `1` bypasses the Gemini API-key guard; see docs/stability.md before using. |
 | `DSH_CONNECTOR_DEFAULT_CWD` | process cwd | Default `cwd` when a call omits it. |
 | `DSH_CONNECTOR_ALLOWED_ROOTS` | unrestricted | `:`/`;`-separated roots the `cwd`/`add_dirs` must stay inside. |
 | `DSH_CONNECTOR_MAX_RUN_SECONDS` | `3600` | Hard cap per run. |
@@ -191,6 +193,12 @@ Per-agent task limits: `doubao` 8,000 chars (argv), `claude`/`codebuddy`/`gemini
 | `.cmd` shims | — | `cmd /d /s /c` + verbatim quoting | — |
 
 The connector is cross-platform; each **worker** still needs its own CLI to exist on that machine. macOS app bundles are auto-detected; elsewhere install the CLI or set the `*_BIN` variable.
+
+## Stability and account safety
+
+See [docs/stability.md](docs/stability.md). Short version: DSH/Codex/Hermes are live-tested; Claude/Gemini are parser-tested but not live here; WorkBuddy needs its own CLI login; Doubao and WorkBuddy are community/desktop bridges.
+
+**Gemini:** Google prohibits third-party tools piggybacking Gemini CLI OAuth. Use `GEMINI_API_KEY` (AI Studio) or Vertex credentials. The connector refuses Gemini without them unless `DSH_CONNECTOR_ALLOW_GEMINI_OAUTH=1`.
 
 ## Agent setup and auth
 

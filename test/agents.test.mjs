@@ -42,6 +42,7 @@ const child = spawn(process.execPath, [server], {
     DSH_HOME: home,
     DSH_CONNECTOR_ALLOWED_ROOTS: ws,
     DSH_CONNECTOR_DEFAULT_CWD: ws,
+    GEMINI_API_KEY: 'test-key-not-used',
   },
   stdio: ['pipe', 'pipe', 'pipe'],
 });

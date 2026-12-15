@@ -9,6 +9,7 @@ Multi-agent bridge: one MCP endpoint, many workers.
 - Normalized permission modes mapped to each CLI; per-agent model overrides; session continuation where supported.
 - Per-agent detection with install/auth hints, version probes, and `*_BIN` overrides.
 - Per-agent task length limits (argv-based CLIs) and clear errors.
+- Gemini OAuth safety guard: refuses to run without API-key/Vertex credentials unless explicitly opted in; account-safety notes in `docs/stability.md`.
 - Legacy `dsh_delegate` / `dsh_status` / `dsh_cancel` / `dsh_doctor` tools remain as aliases.
 - Multi-agent stub test suite; live-tested DSH, Codex (incl. resume), Hermes and Doubao on macOS.
 - Installer now eagers the generic agent tools; docs split into `docs/workers.md` and `docs/providers.md`.
