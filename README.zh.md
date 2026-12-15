@@ -142,6 +142,8 @@ DONE
 
 `approval_policy` 只对 DSH 生效（headless 没有审批 UI）。
 
+省略 `permission_mode` 时按 `workspace-write` 处理：Claude/CodeBuddy 映射为 `acceptEdits`，Gemini 映射为 `auto_edit`。
+
 把任务交给 worker 等于把本机代码执行权交给 MCP 客户端。只接可信客户端，并能用 `DSH_CONNECTOR_ALLOWED_ROOTS` / `read-only` 就尽量用。
 
 ## 长任务

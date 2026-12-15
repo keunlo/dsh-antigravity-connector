@@ -144,6 +144,8 @@ The connector rejects `session_id` when the adapter has no resume support.
 
 `approval_policy` is only used by DSH (headless has no approval UI). Other agents decide their own approvals.
 
+If `permission_mode` is omitted, the connector applies `workspace-write`; for Claude/CodeBuddy that is `acceptEdits`, for Gemini `auto_edit`.
+
 Delegating to an agent grants the MCP client the ability to execute code on this machine. Treat the client as trusted code; use `DSH_CONNECTOR_ALLOWED_ROOTS` and `read-only` where possible.
 
 ## Long runs

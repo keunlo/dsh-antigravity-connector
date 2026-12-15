@@ -21,7 +21,6 @@ import { buildEntry } from './lib/entry.mjs';
 import { PARSERS } from './lib/parsers.mjs';
 import {
   agentMeta,
-  allAgentIds,
   detectAgent,
   externalAdapter,
   listExternalAgents,
@@ -501,7 +500,7 @@ function startRun(options) {
     });
   } catch (error) {
     run.status = 'failed';
-    run.spawnError = error.message;
+    run.spawnError = `${error.message} (code=${error.code || '-'} path=${error.path || '-'} cmd=${built.command} args=${built.args.join(' ')})`;
     run.endedAt = Date.now();
     registerRun(run);
     run.settled = Promise.resolve();
@@ -634,7 +633,7 @@ function startAgentRun(adapter, options) {
     });
   } catch (error) {
     run.status = 'failed';
-    run.spawnError = error.message;
+    run.spawnError = `${error.message} (code=${error.code || '-'} path=${error.path || '-'} cmd=${built.command} args=${built.args.join(' ')})`;
     run.endedAt = Date.now();
     registerRun(run);
     run.settled = Promise.resolve();
@@ -704,7 +703,7 @@ function startAgentRun(adapter, options) {
   });
 
   child.on('error', (error) => {
-    run.spawnError = error.message;
+    run.spawnError = `${error.message} (code=${error.code || '-'} path=${error.path || '-'} cmd=${built.command} args=${built.args.join(' ')})`;
     if (run.status === 'running') finishRun(run, -1);
   });
   child.on('close', (code, signal) => {
@@ -1078,7 +1077,6 @@ const TOOLS = [
       properties: {
         agent: {
           type: 'string',
-          enum: allAgentIds(),
           description:
             'Worker id. Aliases also work: gpt/chatgpt/openai -> codex, workbuddy/wb -> codebuddy, deepseek -> dsh, claude-code -> claude, google-gemini -> gemini, hermes-agent -> hermes, bytedance/豆包 -> doubao.',
         },
