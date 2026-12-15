@@ -99,7 +99,7 @@ reason: completed
 DONE
 ```
 
-失败返回 `isError: true`，并带 agent 的 reason、`error_kind`（`auth`、`quota_or_rate_limit`、`permission`、`context`、`timeout`、`spawn`、`crash`、`agent_error`）、可执行提示和 stderr 尾部。
+失败返回 `isError: true`，并带 agent 的 reason、`error_kind`（`auth`、`quota_or_rate_limit`、`permission`、`config`、`context`、`timeout`、`spawn`、`crash`、`agent_error`）、可执行提示和 stderr 尾部。
 
 ## 路由示例
 
@@ -128,7 +128,7 @@ DONE
 - 测试 / 校验 → `dsh`、`codex`、`claude`
 - 其它 → `codex`、`dsh`、`claude`、`hermes`、`doubao`
 
-不可用的 worker 会跳过。如果 worker 在**动手之前**以 `spawn`、`auth`、`quota_or_rate_limit` 失败，连接器会换下一个，并报告尝试过程：
+不可用的 worker 会跳过。如果 worker 在**动手之前**以 `spawn`、`auth`、`quota_or_rate_limit`、`config` 失败，连接器会换下一个，并报告尝试过程：
 
 ```
 === ROUTER ===

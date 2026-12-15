@@ -263,12 +263,60 @@ async function scenarioRedaction() {
   await client.close();
 }
 
+async function scenarioConfigErrors() {
+  const client = connect({ ...baseEnv, HERMES_BIN: path.join(here, 'stub-config-error.mjs') });
+  await client.init();
+  const failed = await delegate(client, 'hermes', 'this worker cannot even parse its config');
+  const report = client.text(failed);
+  check(
+    'a YAML/JSON parse failure is classified as config',
+    report.includes('error_kind: config'),
+    report.slice(0, 400),
+  );
+  check(
+    'the config hint names the BOM cause and the patch file',
+    report.includes('UTF-8 BOM') && report.includes('cordis.patch.yml'),
+    report.slice(-500),
+  );
+  await client.close();
+
+  // --doctor must flag a BOM in the headless patch, which dsh refuses to parse.
+  const bomHome = path.join(home, 'bom-home');
+  const patch = path.join(bomHome, 'profiles', 'headless', 'cordis.patch.yml');
+  mkdirSync(path.dirname(patch), { recursive: true });
+  const runDoctor = async () => {
+    const child = spawn(process.execPath, [server, '--doctor'], {
+      cwd: root,
+      env: { ...baseEnv, DSH_HOME: bomHome },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let out = '';
+    child.stdout.on('data', (data) => (out += data.toString()));
+    await new Promise((resolve) => child.once('close', resolve));
+    return JSON.parse(out);
+  };
+
+  writeFileSync(patch, `${'\ufeff'}- id: pi-ai\n  config:\n    provider: ark\n`);
+  const withBom = await runDoctor();
+  check('--doctor reports headless_patch_bom for a BOM file', withBom.headless_patch_bom === true, JSON.stringify(withBom.headless_patch_bom));
+  check(
+    '--doctor hints that the BOM must be removed',
+    (withBom.hints ?? []).some((hint) => hint.includes('UTF-8 BOM')),
+    JSON.stringify(withBom.hints),
+  );
+
+  writeFileSync(patch, '- id: pi-ai\n  config:\n    provider: ark\n');
+  const clean = await runDoctor();
+  check('--doctor reports no BOM for a clean file', clean.headless_patch_bom === false, JSON.stringify(clean.headless_patch_bom));
+}
+
 try {
   await scenarioProtocolAndTraversal();
   await scenarioCapabilities();
   await scenarioStateDirectory();
   await scenarioRetention();
   await scenarioRedaction();
+  await scenarioConfigErrors();
 } catch (error) {
   failures.push(`exception: ${error.message}`);
   console.error('HARDENING TEST ERROR:', error.stack);

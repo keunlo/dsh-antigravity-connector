@@ -1,6 +1,6 @@
 {
   "name": "dsh-antigravity-connector",
-  "version": "2.2.0",
+  "version": "2.2.1",
   "description": "Dependency-free MCP bridge that lets Google Antigravity, Claude Desktop, Cursor or VS Code delegate tasks to local coding agents (DeepSeek Harness, Codex, WorkBuddy, Claude Code, Gemini CLI, Hermes, Doubao) on macOS, Windows and Linux.",
   "type": "module",
   "license": "MIT",

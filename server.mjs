@@ -608,6 +608,15 @@ function classifyError(run, code) {
   if (/permission denied|not permitted|approval|eacces|read-only file system|sandbox/i.test(text)) {
     return 'permission';
   }
+  // A worker that cannot parse its own config never reaches the model. The
+  // usual Windows cause is a UTF-8 BOM (PowerShell 5.1 default) or bad indent.
+  if (
+    /failed to parse overlay|yamlparseerror|failed to parse [^\s]*\.(ya?ml|json)|is not valid json|unexpected scalar at node end/i.test(
+      text,
+    )
+  ) {
+    return 'config';
+  }
   if (/context length|maximum context|too many tokens|token limit/i.test(text)) return 'context';
   if (/timed? out|etimedout|\btimeout\b/i.test(text)) return 'timeout';
   if (code === null || code === -1 || code === undefined) return 'crash';
@@ -622,6 +631,11 @@ function failureHint(kind, agent) {
       return 'The worker hit a rate limit or quota. Wait and retry later, use another worker, or raise the account quota.';
     case 'permission':
       return 'The worker denied an action or needs approval. Raise permission_mode, approve in its UI, or narrow the task.';
+    case 'config':
+      return (
+        'The worker could not parse its own configuration, so it never started the task. On Windows the usual cause is a UTF-8 BOM ' +
+        'or bad indentation. For dsh, re-save ~/.dsh/profiles/headless/cordis.patch.yml as UTF-8 without BOM and retry.'
+      );
     case 'context':
       return 'The task/context is too large for this worker. Split the task or point it at files instead of pasting content.';
     case 'timeout':
@@ -1306,6 +1320,16 @@ function envFileHasKey(file) {
   }
 }
 
+/** PowerShell 5.1 writes a BOM by default; dsh's YAML parser rejects it. */
+function fileHasBom(file) {
+  try {
+    const head = readFileSync(file).subarray(0, 3);
+    return head.length === 3 && head[0] === 0xef && head[1] === 0xbb && head[2] === 0xbf;
+  } catch {
+    return false;
+  }
+}
+
 function fileHas(file, literal) {
   try {
     return readFileSync(file, 'utf8').includes(literal);
@@ -1351,6 +1375,7 @@ function doctorReport() {
     },
     headless_profile: null,
     headless_patch: false,
+    headless_patch_bom: false,
     hints: [],
   };
   try {
@@ -1376,6 +1401,7 @@ function doctorReport() {
   }
   report.headless_profile = existsSync(path.join(home, 'profiles', 'headless'));
   report.headless_patch = fileHas(headlessPatch, '- id:');
+  report.headless_patch_bom = fileHasBom(headlessPatch);
   const patchText = (() => {
     try {
       return readFileSync(headlessPatch, 'utf8');
@@ -1407,6 +1433,11 @@ function doctorReport() {
   if (report.headless_patch) {
     report.hints.push(
       `The headless profile has a user patch; its provider, model and credentials come from ${headlessPatch}.`,
+    );
+  }
+  if (report.headless_patch_bom) {
+    report.hints.push(
+      `${headlessPatch} starts with a UTF-8 BOM; dsh will refuse to parse it. Re-save the file as UTF-8 without BOM.`,
     );
   }
   if (typeof report.default_cwd === 'string' && path.parse(report.default_cwd).root === report.default_cwd) {
@@ -1607,7 +1638,7 @@ function progressHook(context, label) {
   };
 }
 
-const FALLBACK_KINDS = new Set(['spawn', 'auth', 'quota_or_rate_limit']);
+const FALLBACK_KINDS = new Set(['spawn', 'auth', 'quota_or_rate_limit', 'config']);
 
 function launchForAgent(agentId, p) {
   if (agentId === 'dsh') {

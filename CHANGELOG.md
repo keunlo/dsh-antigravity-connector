@@ -1,5 +1,14 @@
 # Changelog
 
+## 2.2.1 — 2026-12-15
+
+Windows config-failure release.
+
+- **New `config` error kind:** a worker that dies while parsing its own configuration (YAML/JSON) is no longer reported as a generic `agent_error`. It maps to `error_kind: config` with a hint pointing at the real cause (a UTF-8 BOM or bad indentation) and at dsh's `~/.dsh/profiles/headless/cordis.patch.yml`. This was the exact failure seen on Windows, where `PowerShell 5.1`-written patches start with `EF BB BF` and dsh aborts with `YAMLParseError: Unexpected scalar at node end` in 0.2s.
+- **Auto-routing:** `config` is now a safe fallback kind, since the problem belongs to that worker alone.
+- **`--doctor` / `agent_doctor`:** new `headless_patch_bom` flag (reads the first three bytes) plus a hint when the headless patch carries a BOM.
+- **Tests:** 115 checks (was 110) covering the new classification and both BOM/clean doctor paths.
+
 ## 2.2.0 — 2026-12-15
 
 Security and operability release.

@@ -101,7 +101,7 @@ reason: completed
 DONE
 ```
 
-Failures return `isError: true` plus the agent's reason, `error_kind` (`auth`, `quota_or_rate_limit`, `permission`, `context`, `timeout`, `spawn`, `crash`, `agent_error`), an actionable hint, and the stderr tail.
+Failures return `isError: true` plus the agent's reason, `error_kind` (`auth`, `quota_or_rate_limit`, `permission`, `config`, `context`, `timeout`, `spawn`, `crash`, `agent_error`), an actionable hint, and the stderr tail.
 
 ## Routing examples
 
@@ -130,7 +130,7 @@ Rules that keep routing sane:
 - tests / verification → `dsh`, `codex`, `claude`
 - everything else → `codex`, `dsh`, `claude`, `hermes`, `doubao`
 
-Unavailable workers are skipped. If a worker fails before doing any work with `spawn`, `auth` or `quota_or_rate_limit`, the connector tries the next candidate and reports the attempts:
+Unavailable workers are skipped. If a worker fails before doing any work with `spawn`, `auth`, `quota_or_rate_limit` or `config`, the connector tries the next candidate and reports the attempts:
 
 ```
 === ROUTER ===
