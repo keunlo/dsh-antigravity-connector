@@ -556,7 +556,17 @@ function killTree(run) {
   run.cancelled = true;
   if (!child || child.exitCode !== null) return;
   if (IS_WIN) {
-    spawnSync('taskkill', ['/pid', String(child.pid), '/T', '/F'], { windowsHide: true, timeout: 15_000 });
+    const result = spawnSync('taskkill', ['/pid', String(child.pid), '/T', '/F'], {
+      windowsHide: true,
+      timeout: 15_000,
+    });
+    if (result.error || result.status !== 0) {
+      try {
+        child.kill('SIGTERM');
+      } catch {
+        /* already gone */
+      }
+    }
     return;
   }
   try {

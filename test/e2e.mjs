@@ -26,11 +26,19 @@ function check(name, condition, detail = '') {
   }
 }
 
+const dshBin = process.platform === 'win32' ? path.join(ws, 'stub-dsh.cmd') : stub;
+if (process.platform === 'win32') {
+  // Exercise the cmd.exe shim path on Windows CI.
+  writeFileSync(dshBin, `@echo off\r\n"${process.execPath}" "${stub}" %*\r\n`, 'utf8');
+}
+
 const child = spawn(process.execPath, [server], {
-  cwd: ws,
+  // Keep the connector's process cwd outside the disposable workspace so
+  // Windows can delete it while the connector is still shutting down.
+  cwd: root,
   env: {
     ...process.env,
-    DSH_BIN: stub,
+    DSH_BIN: dshBin,
     DSH_HOME: home,
     DEEPSEEK_API_KEY: '',
     DSH_CONNECTOR_ALLOWED_ROOTS: ws,
@@ -149,9 +157,16 @@ async function main() {
   check('doctor reports the allowed roots and default cwd', report.allowed_roots[0] === ws && report.default_cwd === ws, JSON.stringify({ roots: report.allowed_roots, cwd: report.default_cwd }));
 
   child.stdin.end();
+  await new Promise((resolve) => {
+    const timer = setTimeout(resolve, 2000);
+    child.once('close', () => {
+      clearTimeout(timer);
+      resolve();
+    });
+  });
   console.log(failures.length === 0 ? '\nALL CHECKS PASSED' : `\nFAILED: ${failures.join(', ')}`);
-  rmSync(ws, { recursive: true, force: true });
-  rmSync(home, { recursive: true, force: true });
+  rmSync(ws, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+  rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
   process.exit(failures.length === 0 ? 0 : 1);
 }
 
