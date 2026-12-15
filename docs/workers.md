@@ -5,6 +5,22 @@ detects the CLI and routes one task.
 
 Run `node server.mjs --list-agents` or the `agent_list` MCP tool to see the
 current machine's state. Set `<ID>_BIN` to point at a CLI that is not on PATH.
+Detection is cached per process: call `agent_list(refresh=true)` (or
+`agent_doctor(refresh=true)`) after installing a CLI or signing in.
+
+## What each worker accepts
+
+Options that a worker cannot honour are rejected, not silently dropped.
+
+| Worker | `session_id` | `model` | `permission_mode` | `add_dirs` | `approval_policy` |
+|---|---|---|---|---|---|
+| `dsh` | yes | no (profile) | yes | yes | yes |
+| `codex` | yes | yes | yes | no | no |
+| `codebuddy` | yes | yes | yes | yes | no |
+| `claude` | yes | yes | yes | yes | no |
+| `gemini` | no | yes | yes | yes | no |
+| `hermes` | yes | yes | only `danger-full-access` | no | no |
+| `doubao` | yes | yes | no | no | no |
 
 ## dsh — DeepSeek Harness
 

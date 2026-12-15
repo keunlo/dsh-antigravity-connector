@@ -6,7 +6,7 @@ Two different things are being tested:
 
 1. **The connector's routing layer** — MCP lifecycle, spawning, JSON/stream
    parsing, sessions, cancellation, errors, installer. This runs in CI on
-   Ubuntu, macOS, and Windows with Node 18/22/24 against **stub CLIs**.
+   Ubuntu, macOS, and Windows with Node 18/20/22/24 against **stub CLIs**.
 2. **The real vendor CLIs** — only those installed and authenticated on the
    development machine were exercised end to end.
 
@@ -23,11 +23,17 @@ Two different things are being tested:
 There has been no multi-hour soak test and no real-CLI test on Windows/Linux.
 Treat the first real run of any new worker as a smoke test.
 
-Version 2.1 also adds: structured `error_kind` + hints, health probes
-(`agent_doctor(probe=true)`), auto routing with auth/quota/ spawn fallback,
+Version 2.1 added structured `error_kind` + hints, health probes
+(`agent_doctor(probe=true)`), auto routing with auth/quota/spawn fallback,
 run persistence under `~/.dsh-connector`, a concurrency cap, idempotency keys,
 a `danger-full-access` opt-in, secret redaction in stderr/tool previews, parser
 fixtures, multi-client installation, and an extracted tool-schema module.
+
+Version 2.2 hardens the edges around that: validated `run_id`s (a traversal
+attempt could previously read arbitrary `*.json` files), `0700`/`0600` state
+with retention, a wider redaction rule set, rejection of options a worker
+cannot honour, an `auto`+`session_id` guard, cache refresh for new installs,
+a cancel watchdog, and protocol-version negotiation.
 
 ## Stability tiers
 

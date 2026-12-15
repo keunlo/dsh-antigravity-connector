@@ -77,11 +77,11 @@ node server.mjs --list-agents
 
 | Tool | What it does |
 |---|---|
-| `agent_list` | Show every worker: id, availability, version, install/auth hint, capabilities. |
+| `agent_list` | Show every worker: id, availability, version, install/auth hint, capabilities. `refresh: true` re-probes after you install a CLI. |
 | `agent_delegate` | Route one task: `agent` (required; a worker id or `auto`), `task` (required), `cwd`, `session_id`, `permission_mode`, `add_dirs`, `model`, `idempotency_key`, `wait_seconds`. Blocks until done or the wait expires. |
 | `agent_status` | Read a run by `run_id`: state, events, tool activity, final answer, `session_id`. |
 | `agent_cancel` | Kill the worker process tree. |
-| `agent_doctor` | Diagnose one worker (`agent: "codex"`) or all workers; `probe: true` checks Codex login, Doubao CDP, Gemini credentials. |
+| `agent_doctor` | Diagnose one worker (`agent: "codex"`) or all workers; `probe: true` checks Codex login, Doubao CDP, Gemini credentials; `refresh: true` clears cached detection. |
 | `dsh_delegate`, `dsh_status`, `dsh_cancel`, `dsh_doctor` | Legacy aliases fixed to DeepSeek Harness. |
 
 A completed run returns a normalized block:
@@ -167,7 +167,9 @@ The connector rejects `session_id` when the adapter has no resume support.
 | `plan` | `--sandbox read-only` | `plan` | `plan` | `read-only` | — |
 | `default` | workspace-write | agent default | agent default | agent default | — |
 
-`approval_policy` is only used by DSH (headless has no approval UI). Other agents decide their own approvals.
+`approval_policy` is only used by DSH (headless has no approval UI). Passing it to another worker is rejected, not ignored.
+
+The same honesty applies to the other per-worker options: `add_dirs` is supported by `dsh`, `claude`, `codebuddy` and `gemini`; `model` by every worker except DSH (configure its headless profile). Unsupported combinations fail with an explanation instead of silently dropping the option.
 
 If `permission_mode` is omitted, the connector applies `workspace-write`; for Claude/CodeBuddy that is `acceptEdits`, for Gemini `auto_edit`.
 
@@ -190,6 +192,8 @@ Run metadata is persisted under `DSH_CONNECTOR_STATE_DIR` (default `~/.dsh-conne
 
 Reusing `idempotency_key` returns the earlier run instead of spawning a duplicate worker.
 
+Run metadata may contain whole final answers, so it is private: the state directory is created with mode `0700`, every run file is `0600`, and old files are pruned to `DSH_CONNECTOR_KEEP_RUNS`. `run_id` is validated (`run-` + 12 hex characters) and only resolved inside that directory — a forged id cannot read other files on the machine.
+
 ## Configuration
 
 | Environment variable | Default | Meaning |
@@ -209,7 +213,8 @@ Reusing `idempotency_key` returns the earlier run instead of spawning a duplicat
 | `DSH_CONNECTOR_ALLOWED_ROOTS` | unrestricted | `:`/`;`-separated roots the `cwd`/`add_dirs` must stay inside. |
 | `DSH_CONNECTOR_MAX_RUN_SECONDS` | `3600` | Hard cap per run. |
 | `DSH_CONNECTOR_MAX_CONCURRENT_RUNS` | `4` | Reject new runs above this many live workers. |
-| `DSH_CONNECTOR_STATE_DIR` | `~/.dsh-connector` | Run metadata for `agent_status` after restart. |
+| `DSH_CONNECTOR_STATE_DIR` | `~/.dsh-connector` | Run metadata for `agent_status` after restart (created `0700`). |
+| `DSH_CONNECTOR_KEEP_RUNS` | `500` | How many run files to retain; older ones are pruned. |
 | `DSH_CONNECTOR_ALLOW_DANGER` | unset | `1` permits `permission_mode: danger-full-access`; otherwise it is blocked. |
 
 Per-agent task limits: `doubao` 8,000 chars (argv), `claude`/`codebuddy`/`gemini`/`hermes` 16,000 (argv), `dsh`/`codex` 200,000 (stdin). Longer briefs belong in a file in `cwd`.
@@ -261,7 +266,7 @@ npm test
 
 The suite uses stub CLIs (no model calls): MCP lifecycle, DSH, Codex + resume, WorkBuddy, Claude, Gemini, Hermes, Doubao, errors, task limits, installer merge/idempotency/remove/invalid JSON.
 
-GitHub Actions runs the same suite on Ubuntu, macOS, and Windows with Node 18/22/24.
+110 checks in total, including `test/hardening.test.mjs` (run_id validation, private state, retention, option rejection, protocol negotiation, redaction). GitHub Actions runs the same suite on Ubuntu, macOS, and Windows with Node 18/20/22/24.
 
 ## License
 

@@ -18,11 +18,16 @@ intended function, not a vulnerability.
 - `permission_mode` is mapped to each worker's own flags. `danger-full-access`
   is blocked unless `DSH_CONNECTOR_ALLOW_DANGER=1`.
 - The connector never reads or forwards Antigravity/Gemini OAuth tokens.
-- Stderr and tool previews are redacted for common key patterns before being
-  stored or displayed. The final answer is not redacted (it may contain code).
+- Stderr, error messages and tool previews are redacted for common credential
+  patterns (`sk-…`, `AIza…`, GitHub/Slack/Hugging Face/GitLab/npm tokens, AWS
+  access keys, JWTs, PEM blocks, `*_API_KEY=…`). The final answer is not
+  redacted, because it is usually the code the caller asked for.
+- `run_id` is validated (`run-` + 12 hex characters) and resolved only inside
+  the state directory, so a crafted id cannot read other files.
 - Run metadata is written to `~/.dsh-connector` (or
-  `DSH_CONNECTOR_STATE_DIR`), including the final answer. It may contain
-  sensitive task output; protect that directory.
+  `DSH_CONNECTOR_STATE_DIR`) as `0700` directories and `0600` files, including
+  the final answer, and pruned to `DSH_CONNECTOR_KEEP_RUNS`. It may contain
+  sensitive task output; keep it on a trusted disk.
 - Gemini is refused without API-key/Vertex credentials unless explicitly
   opted in; see `docs/stability.md` for why.
 

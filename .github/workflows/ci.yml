@@ -5,13 +5,20 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   test:
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
-        node: [18, 22, 24, 26]
+        node: [18, 20, 22, 24]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -22,3 +29,9 @@ jobs:
         run: node --version && npm --version
       - name: Test
         run: npm test
+      - name: Check the CLI entry points
+        run: |
+          node server.mjs --version
+          node server.mjs --help
+          node server.mjs --print-config
+          node install.mjs --dry-run --config ci-entry.json

@@ -1,11 +1,11 @@
 # Verification matrix
 
-Last updated: 2026-12-15, connector v2.1.0.
+Last updated: 2026-12-15, connector v2.2.0.
 
 Two levels of verification:
 
 1. **Routing/parser tests** — `npm test` with stub CLIs, no model calls. Runs in
-   CI on Ubuntu, macOS, and Windows with Node 18/22/24/26.
+   CI on Ubuntu, macOS, and Windows with Node 18/20/22/24 (110 checks).
 2. **Live CLI runs** — the worker's real CLI, authenticated on the development
    machine (macOS arm64, Node 26.15.0).
 
@@ -27,6 +27,9 @@ Stub coverage (`test/`):
 - idempotency, concurrency cap, async + cancel, persistence across restart
 - installer merge/idempotency/remove/invalid JSON/VS Code `servers` key
 - MCP lifecycle, DSH native runs, allowed roots, doctor
+- v2.2 hardening: `run_id` traversal rejection, `0700`/`0600` state, retention
+  pruning, `add_dirs`/`approval_policy`/`model` rejection, `auto`+`session_id`
+  guard, cache refresh, protocol negotiation, redaction of leaked secrets
 
 Not covered:
 

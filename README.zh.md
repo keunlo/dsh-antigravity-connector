@@ -75,11 +75,11 @@ node server.mjs --list-agents
 
 | 工具 | 作用 |
 |---|---|
-| `agent_list` | 列出所有 worker：id、可用性、版本、安装/登录提示、能力 |
+| `agent_list` | 列出所有 worker：id、可用性、版本、安装/登录提示、能力；`refresh: true` 重新探测（装完 CLI 后用） |
 | `agent_delegate` | 路由一个任务：`agent`（必填；worker id 或 `auto`）、`task`（必填）、`cwd`、`session_id`、`permission_mode`、`add_dirs`、`model`、`idempotency_key`、`wait_seconds` |
 | `agent_status` | 按 `run_id` 查状态、事件、工具调用、最终答复、`session_id` |
 | `agent_cancel` | 杀掉 worker 进程树 |
-| `agent_doctor` | 诊断一个 worker（`agent: "codex"`）或全部；`probe: true` 会查 Codex 登录、豆包 CDP、Gemini 凭据 |
+| `agent_doctor` | 诊断一个 worker（`agent: "codex"`）或全部；`probe: true` 查 Codex 登录、豆包 CDP、Gemini 凭据；`refresh: true` 清缓存重探 |
 | `dsh_*` | 旧的 DeepSeek Harness 专用别名，仍然可用 |
 
 完成时返回统一格式：
@@ -165,7 +165,9 @@ chosen: claude
 | `plan` | `--sandbox read-only` | `plan` | `plan` | `read-only` | — |
 | `default` | workspace-write | agent 默认 | agent 默认 | agent 默认 | — |
 
-`approval_policy` 只对 DSH 生效（headless 没有审批 UI）。
+`approval_policy` 只对 DSH 生效（headless 没有审批 UI）；传给其它 worker 会直接报错，而不是被静默忽略。
+
+其它选项同理：`add_dirs` 只有 `dsh`/`claude`/`codebuddy`/`gemini` 支持；`model` 除 DSH 外都支持（DSH 请在 headless profile 里配）。不支持的组合会明确报错，不会假装生效。
 
 省略 `permission_mode` 时按 `workspace-write` 处理：Claude/CodeBuddy 映射为 `acceptEdits`，Gemini 映射为 `auto_edit`。
 
@@ -188,6 +190,8 @@ agent_cancel(run_id)                                 -> 停止
 
 重复使用 `idempotency_key` 会直接返回之前那次运行，不会重复起 worker。
 
+运行元数据里可能含完整最终答复，所以按私密数据处理：状态目录 `0700`、每个文件 `0600`，并按 `DSH_CONNECTOR_KEEP_RUNS` 清理旧文件。`run_id` 会校验格式（`run-` + 12 位十六进制）且只在状态目录内解析——伪造的 id 读不到机器上其它文件。
+
 ## 环境变量
 
 | 变量 | 默认 | 含义 |
@@ -207,7 +211,8 @@ agent_cancel(run_id)                                 -> 停止
 | `DSH_CONNECTOR_ALLOWED_ROOTS` | 不限制 | `:`/`;` 分隔的允许根目录 |
 | `DSH_CONNECTOR_MAX_RUN_SECONDS` | `3600` | 单个任务硬超时 |
 | `DSH_CONNECTOR_MAX_CONCURRENT_RUNS` | `4` | 超过这个并发数就拒绝新任务 |
-| `DSH_CONNECTOR_STATE_DIR` | `~/.dsh-connector` | 运行元数据，供重启后 `agent_status` 查询 |
+| `DSH_CONNECTOR_STATE_DIR` | `~/.dsh-connector` | 运行元数据，供重启后 `agent_status` 查询（目录 `0700`） |
+| `DSH_CONNECTOR_KEEP_RUNS` | `500` | 保留多少个运行记录文件，超出自动清理 |
 | `DSH_CONNECTOR_ALLOW_DANGER` | 未设 | 设为 `1` 才允许 `danger-full-access`，否则直接拒绝 |
 
 单任务长度限制：`doubao` 8,000 字符（argv），`claude`/`codebuddy`/`gemini`/`hermes` 16,000，`dsh`/`codex` 200,000（stdin）。更长的 brief 写进 `cwd` 里的文件。
@@ -259,7 +264,7 @@ npm test
 
 测试用假 CLI（不调模型）：MCP 生命周期、DSH、Codex + 续接、WorkBuddy、Claude、Gemini、Hermes、Doubao、错误、长度限制、安装器合并/幂等/删除/坏 JSON。
 
-GitHub Actions 在 Ubuntu、macOS、Windows 上以 Node 18/22/24 跑同一套测试。
+共 110 项检查，其中 `test/hardening.test.mjs` 覆盖 run_id 校验、状态目录权限、保留策略、选项拒绝、协议协商和脱敏。GitHub Actions 在 Ubuntu、macOS、Windows 上以 Node 18/20/22/24 跑同一套测试。
 
 ## License
 

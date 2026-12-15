@@ -1,5 +1,21 @@
 # Changelog
 
+## 2.2.0 — 2026-12-15
+
+Security and operability release.
+
+- **run_id hardening (security):** run ids must match `run-` + 12 hex characters and are resolved only inside the state directory. A crafted `run_id` such as `../../secrets` could previously read any readable `*.json` file on the machine and render its contents back to the MCP client.
+- **Private run state:** the state directory is created `0700`, run files are written `0600`, and old metadata is pruned (`DSH_CONNECTOR_KEEP_RUNS`, default 500, checked every 20 writes).
+- **Broader secret redaction:** Google `AIza…`, `sk-ant`, Slack, Hugging Face, GitLab, npm, AWS secret keys, JWTs, PEM blocks and `*_API_KEY=…` assignments are scrubbed in a dedicated, tested module (`lib/redact.mjs`).
+- **No silently ignored options:** `add_dirs`, `approval_policy` and `model` are now rejected by workers that cannot honour them instead of being dropped. `add_dirs` support is declared per worker (dsh, claude, codebuddy, gemini).
+- **Auto-routing guard:** `agent="auto"` refuses `session_id`, because a session belongs to one worker.
+- **Cache refresh:** `agent_list(refresh=true)`, `agent_doctor(refresh=true)` and `dsh_doctor(refresh=true)` re-probe PATH/app bundles after installing a CLI or signing in.
+- **Run lifecycle:** external runs persist their `running` state immediately, a watchdog forces `cancelled` if a killed process never exits, and wait timers are cleared instead of lingering.
+- **MCP handshake:** unsupported `protocolVersion` values receive an implemented version instead of being echoed; the server version is read from `package.json`.
+- **Prompt hygiene:** follow-up hints name `agent_status`/`agent_cancel` for every worker, and the error section is no longer labelled "DSH".
+- **Installer:** configs written with `--env` are `0600` and warn that values are stored in plain text.
+- **Tests and CI:** 110 checks (was 89), including `test/hardening.test.mjs`; CI matrix back to Node 18/20/22/24 (12 jobs).
+
 ## 2.1.0 — 2026-12-15
 
 Hardening and routing release.

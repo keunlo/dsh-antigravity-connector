@@ -1,7 +1,7 @@
 {
   "name": "dsh-antigravity-connector",
-  "version": "2.1.0",
-  "description": "MCP bridge that lets Google Antigravity delegate tasks to a local DeepSeek Harness agent on macOS, Windows, and Linux.",
+  "version": "2.2.0",
+  "description": "Dependency-free MCP bridge that lets Google Antigravity, Claude Desktop, Cursor or VS Code delegate tasks to local coding agents (DeepSeek Harness, Codex, WorkBuddy, Claude Code, Gemini CLI, Hermes, Doubao) on macOS, Windows and Linux.",
   "type": "module",
   "license": "MIT",
   "bin": {
@@ -9,23 +9,23 @@
     "dsh-connector-install": "install.mjs"
   },
   "files": [
-    "server.mjs",
-    "install.mjs",
-    "lib/",
-    "docs/",
+    "CHANGELOG.md",
+    "CONTRIBUTING.md",
+    "LICENSE",
     "README.md",
     "README.zh.md",
-    "LICENSE",
     "SECURITY.md",
-    "CONTRIBUTING.md",
-    "CHANGELOG.md"
+    "docs/",
+    "install.mjs",
+    "lib/",
+    "server.mjs"
   ],
   "engines": {
     "node": ">=18"
   },
   "scripts": {
     "start": "node server.mjs",
-    "test": "node test/parsers.test.mjs && node test/e2e.mjs && node test/agents.test.mjs && node test/advanced.test.mjs && node test/install.test.mjs"
+    "test": "node test/parsers.test.mjs && node test/e2e.mjs && node test/agents.test.mjs && node test/advanced.test.mjs && node test/install.test.mjs && node test/hardening.test.mjs"
   },
   "keywords": [
     "mcp",
@@ -36,7 +36,13 @@
     "dsh",
     "agent",
     "cursor",
-    "claude-code"
+    "claude-code",
+    "multi-agent",
+    "mcp-server",
+    "codex",
+    "gemini-cli",
+    "hermes",
+    "doubao"
   ],
   "repository": {
     "type": "git",

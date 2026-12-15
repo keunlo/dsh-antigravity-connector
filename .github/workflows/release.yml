@@ -1,0 +1,30 @@
+name: release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  package:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Test
+        run: npm test
+      - name: Pack
+        run: |
+          npm pack
+          for file in *.tgz; do sha256sum "$file" > "$file.sha256"; done
+      - name: Attach to release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            *.tgz
+            *.tgz.sha256
+          generate_release_notes: true
